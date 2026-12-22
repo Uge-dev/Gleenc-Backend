@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import request from 'supertest';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gleenc-chat-album-'));
+Object.assign(process.env, { NODE_ENV: 'test', DATABASE_PROVIDER: 'sqlite', DATABASE_PATH: path.join(directory, 'test.sqlite'), SHARED_PRIVATE_STORAGE_PATH: path.join(directory, 'private'), STORAGE_PROVIDER: 'local', JWT_SECRET: 'chat-album-test-secret-at-least-forty-eight-characters', AUTO_VERIFY_AUTH: 'true', PAYMENT_PROVIDER: 'local', EMAIL_PROVIDER: '', SMTP_HOST: '', BREVO_API_KEY: '', FRONTEND_URL: 'http://localhost:5173' });
+const { app } = await import('../src/app.js');
+const { db } = await import('../src/db/database.js');
+const { TERMS_VERSION, now } = await import('../src/shared/core.js');
+const { publishDueSocialPosts } = await import('../src/shared/community.js');
+const tokens = {};
+const users = {};
+const call = (who, method, route, body, requestKey) => {
+  const query = request(app)[method]('/api/v2' + route);
+  if (who) query.set('Authorization', `Bearer ${tokens[who]}`);
+  if (requestKey) query.set('Idempotency-Key', requestKey);
+  if (body !== undefined) query.send(body);
+  return query;
+};
+const ok = async promise => { const result = await promise; assert.equal(result.status, 200, JSON.stringify(result.body)); return result.body.data; };
+
+test('mixed chat album is atomic, private, individually deletable, and idempotent; social schedules publish from the worker', async () => {
+  for (const [index, name] of ['sender', 'recipient'].entries()) {
+    const result = await ok(call(null, 'post', '/auth/register', { name, email: `${name}@album.test`, phone: `+23480123450${index}0`, password: 'StrongPassword123!', client: 'mobile' }));
+    users[name] = result.user.id;
+    tokens[name] = result.session.accessToken;
+    await ok(call(name, 'post', '/me/terms', { version: TERMS_VERSION }));
+  }
+  assert.equal((await call('sender', 'post', '/me/contacts/sync', { phones: ['08012345010'] })).status, 403);
+  db.prepare('UPDATE users SET phone_verified=1 WHERE id IN (?,?)').run(users.sender, users.recipient);
+  await ok(call('sender', 'post', '/me/contacts/sync', { phones: ['08012345010'] }));
+  assert.equal((await ok(call('sender', 'get', `/people/${users.sender}/connections?mode=contacts`))).people.length, 0);
+  await ok(call('recipient', 'post', '/me/contacts/sync', { phones: ['+2348012345000'] }));
+  assert.deepEqual((await ok(call('sender', 'get', `/people/${users.sender}/connections?mode=contacts`))).people.map(person => person.id), [users.recipient]);
+  const chat = await ok(call('sender', 'post', '/conversations', { userId: users.recipient }));
+  db.prepare('INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run('album-photo', users.sender, 'chat_image', 'image/jpeg', 'photo.jpg', 100, path.join(directory, 'photo.jpg'), '', 'clean', now());
+  const videoFile = path.join(directory, 'chat-video.mp4');
+  execFileSync(require('@ffmpeg-installer/ffmpeg').path, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=64x64:r=5:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', videoFile]);
+  const videoUpload = await request(app).post('/api/v2/media').set('Authorization', `Bearer ${tokens.sender}`).field('kind', 'chat_video').field('scope', 'chat').attach('file', videoFile);
+  assert.equal(videoUpload.status, 200, JSON.stringify(videoUpload.body));
+  assert.equal(videoUpload.body.data.kind, 'chat_video');
+  assert.equal(videoUpload.body.data.url, null);
+  const body = { albumId: 'album_test_12345678', items: [{ attachmentId: 'album-photo', body: 'Photo caption' }, { attachmentId: videoUpload.body.data.id, body: 'Video caption' }] };
+  assert.equal((await call('sender', 'post', `/conversations/${chat.id}/albums`, { ...body, items: [...body.items, { attachmentId: 'missing-file', body: '' }] }, 'album-failed-1')).status, 422);
+  assert.equal((await ok(call('recipient', 'get', `/conversations/${chat.id}/messages`))).messages.length, 0);
+  const sent = await ok(call('sender', 'post', `/conversations/${chat.id}/albums`, body, 'album-good-1'));
+  assert.equal(sent.messages.length, 2);
+  const replay = await ok(call('sender', 'post', `/conversations/${chat.id}/albums`, body, 'album-good-1'));
+  assert.deepEqual(replay.messages.map(item => item.id), sent.messages.map(item => item.id));
+  const received = await ok(call('recipient', 'get', `/conversations/${chat.id}/messages`));
+  assert.deepEqual(received.messages.map(item => item.albumPosition), [0, 1]);
+  assert.deepEqual(received.messages.map(item => item.body), ['Photo caption', 'Video caption']);
+  assert.equal((await call('recipient', 'patch', `/conversations/${chat.id}/messages/${sent.messages[0].id}`, { action: 'delete' })).status, 403);
+  await ok(call('sender', 'patch', `/conversations/${chat.id}/messages/${sent.messages[0].id}`, { action: 'delete' }));
+  assert.equal((await ok(call('recipient', 'get', `/conversations/${chat.id}/messages`))).messages[0].deleted, true);
+  db.prepare('UPDATE messages SET created_at=? WHERE id=?').run('2020-01-01T00:00:00.000Z', sent.messages[1].id);
+  assert.equal((await call('sender', 'patch', `/conversations/${chat.id}/messages/${sent.messages[1].id}`, { action: 'delete' })).status, 409);
+  await ok(call('recipient', 'patch', `/conversations/${chat.id}/messages/${sent.messages[1].id}`, { action: 'hide' }));
+  assert.equal((await ok(call('recipient', 'get', `/conversations/${chat.id}/messages`))).messages.length, 1);
+  const publishAt = new Date(Date.now() + 120000).toISOString();
+  const scheduled = await ok(call('sender', 'post', '/social/posts', { caption: 'Scheduled campus thought', mediaIds: [], publishAt }));
+  assert.equal(scheduled.scheduled, true);
+  assert.equal((await ok(call('recipient', 'get', '/social/feed'))).posts.some(item => item.id === scheduled.id), false);
+  db.prepare('UPDATE shared_social_schedules SET publish_at=? WHERE post_id=?').run('2020-01-01T00:00:00.000Z', scheduled.id);
+  assert.equal(publishDueSocialPosts(), 1);
+  assert.equal((await ok(call('recipient', 'get', '/social/feed'))).posts.some(item => item.id === scheduled.id), true);
+});
