@@ -134,7 +134,45 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
   if ((kind === 'chat_video' || kind === 'chat_image') && scope !== 'chat') throw new HttpError(422, "Choose chat upload purpose.");
   if (file.buffer.length > 256 * 1024 * 1024) throw new HttpError(413, "The selected file is too large to process.");
   assertSafeFilename(file.originalname);
-  await scan(file.buffer);
+  const betaMediaMode =
+    process.env.MEDIA_SECURITY_MODE === "beta" &&
+    !process.env.CLAMAV_HOST;
+
+  if (betaMediaMode) {
+    const allowedKinds = [
+      "image", "review", "avatar", "cover",
+      "receipt", "chat_image", "evidence",
+      "video", "chat_video"
+    ];
+
+    if (!allowedKinds.includes(kind)) {
+      throw new HttpError(
+        503,
+        "This upload requires antivirus scanning."
+      );
+    }
+
+    if (!isCloudinaryEnabled()) {
+      throw new HttpError(
+        503,
+        "Cloud media storage is unavailable."
+      );
+    }
+
+    const betaLimit =
+      ["video", "chat_video"].includes(kind)
+        ? 25 * 1024 * 1024
+        : 8 * 1024 * 1024;
+
+    if (file.buffer.length > betaLimit) {
+      throw new HttpError(
+        413,
+        "File exceeds the beta upload size limit."
+      );
+    }
+  } else {
+    await scan(file.buffer);
+  }
   let buffer = file.buffer,
     detected;
   let provenance = { use: 'none', source: 'none' };
@@ -178,11 +216,11 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
         ...(scope === 'story' ? { trimStart: trim.startSeconds, trimDuration: trim.durationSeconds } : {}),
       });
       detected = { extension: "mp4", mime: "video/mp4" };
-      await scan(buffer);
+      if (!betaMediaMode) await scan(buffer);
     } else if (kind === "voice" && detected.extension === "webm") {
       buffer = await transcodeVoiceBuffer(buffer);
       detected = { extension: "m4a", mime: "audio/mp4" };
-      await scan(buffer);
+      if (!betaMediaMode) await scan(buffer);
     }
   }
   const finalMaximum = ['video','chat_video'].includes(kind) ? (scope === 'product' ? 20 : 10) * 1024 * 1024 : (scope === 'product' ? 4 : 3) * 1024 * 1024;

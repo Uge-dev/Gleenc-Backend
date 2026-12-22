@@ -254,7 +254,10 @@ sharedRouter.get(
     appleSignInAvailable: !!(process.env.APPLE_CLIENT_IDS||'').trim(),
     paymentsAvailable: env.paymentProvider==='paystack' && !!env.paystackSecretKey,
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
-    uploadsAvailable: env.nodeEnv==='test' || !!process.env.CLAMAV_HOST,
+    uploadsAvailable:
+      env.nodeEnv === 'test' ||
+      !!process.env.CLAMAV_HOST ||
+      process.env.MEDIA_SECURITY_MODE === 'beta',
     emailAvailable: !env.autoVerifyAuth && !!(env.brevoApiKey || (env.smtpHost && env.smtpUser && env.smtpPass)) && !!(env.emailFrom || env.smtpFromEmail),
     googleSignInAvailable: googleConfigured(),
     autoVerifyAuth: !env.isProduction && env.autoVerifyAuth,
