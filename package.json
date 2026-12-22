@@ -16,7 +16,9 @@
     "accounts:reconcile": "node src/scripts/reconcile-accounts.js",
     "verification:backfill:dry-run": "node src/scripts/backfill-verification.js",
     "verification:backfill:apply": "node src/scripts/backfill-verification.js --apply",
-    "test:postgres": "node src/scripts/test-postgres-parity.js"
+    "test:postgres": "node src/scripts/test-postgres-parity.js",
+    "migrate:mobile-beta": "node src/scripts/migrate-mobile-beta.js",
+    "test:durable-media": "node --test test/durable-media.test.js"
   },
   "engines": {
     "node": ">=24.0.0"

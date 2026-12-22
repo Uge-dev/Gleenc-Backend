@@ -146,7 +146,7 @@ export async function replyToStory(userId, storyId, body, requestKey) {
   assertSafeText(body, "Story reply");
   const conversation = directConversation(userId, story.owner_id);
   const message = sendChat(userId, conversation.id, { body, storyId }, requestKey);
-  const media = db.prepare("SELECT kind,private_path,public_url FROM shared_media WHERE id=? AND scan_status='clean'").get(story.media_id);
+  const media = db.prepare("SELECT id,kind,bytes,private_path,public_url FROM shared_media WHERE id=? AND scan_status='clean'").get(story.media_id);
   let previewDataUrl = null;
   try { previewDataUrl = await storyReplyPreview(media); } catch { /* A missing thumbnail must not prevent the reply. */ }
   const context = { kind: "story", storyId, caption: story.caption || "", mediaKind: media?.kind || "", previewDataUrl, expiresAt: story.expires_at };

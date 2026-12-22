@@ -44,7 +44,7 @@ export function consumeDownload(userId, token) {
   return transaction(() => {
     const row = db
       .prepare(
-        "SELECT t.*,m.private_path,m.name,m.mime_type FROM shared_download_tokens t JOIN shared_entitlements e ON e.id=t.entitlement_id JOIN shared_media m ON m.id=t.media_id WHERE t.token_hash=? AND t.user_id=? AND e.buyer_id=? AND e.revoked_at IS NULL AND t.used_at IS NULL AND t.expires_at>? AND m.scan_status='clean'",
+        "SELECT t.*,m.private_path,m.name,m.mime_type,m.bytes,m.kind,m.public_url FROM shared_download_tokens t JOIN shared_entitlements e ON e.id=t.entitlement_id JOIN shared_media m ON m.id=t.media_id WHERE t.token_hash=? AND t.user_id=? AND e.buyer_id=? AND e.revoked_at IS NULL AND t.used_at IS NULL AND t.expires_at>? AND m.scan_status='clean'",
       )
       .get(hash(token), userId, userId, now());
     if (!row) throw new HttpError(404, "Download link expired or unavailable.");

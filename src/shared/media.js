@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import sharp from "sharp";
 import zlib from "node:zlib";
-import { db } from "../db/database.js";
+import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
 import { HttpError } from "../lib/http-error.js";
 import { compressVideoBuffer, transcodeVoiceBuffer } from "../services/video-compression.service.js";
@@ -17,10 +17,9 @@ import {
 import { id, now } from "./core.js";
 import { assertSafeFilename } from "./content-policy.js";
 import { inspectImageProvenance } from "../services/image-provenance.service.js";
-export const privateRoot = path.resolve(
-  process.env.SHARED_PRIVATE_STORAGE_PATH ||
-    path.join(path.dirname(env.databasePath), "private-assets"),
-);
+import { privateRoot, databaseMediaStorage, saveMediaPayload, cloudMediaUrl } from './media-file-storage.js';
+import { MAX_PRIVATE_MEDIA_BYTES } from './media-payload-crypto.js';
+export { privateRoot } from './media-file-storage.js';
 const execFileAsync = promisify(execFile);
 async function scanWithCli(buffer) {
   const candidates = [process.env.CLAMSCAN_PATH, '/usr/local/clamav/bin/clamscan', '/usr/local/bin/clamscan', 'clamscan'].filter(Boolean);
@@ -231,38 +230,38 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
   const publicKind = ["image", "video", "avatar", "cover", "review"].includes(
     kind,
   );
-  await fs.mkdir(privateRoot, { recursive: true, mode: 0o700 });
-  const target = path.join(privateRoot, mediaId + "." + detected.extension);
-  await fs.writeFile(target, buffer, { flag: "wx", mode: 0o600 });
+  const durable = databaseMediaStorage;
+  const cloudPublic = publicKind && isCloudinaryEnabled();
+  if (durable && !cloudPublic && buffer.length > MAX_PRIVATE_MEDIA_BYTES) {
+    throw new HttpError(413, 'Private file exceeds the hosted 16 MB limit.');
+  }
+  const target = durable ? '' : path.join(privateRoot, mediaId + "." + detected.extension);
+  if (target) {
+    await fs.mkdir(privateRoot, { recursive: true, mode: 0o700 });
+    await fs.writeFile(target, buffer, { flag: "wx", mode: 0o600 });
+  }
   try {
-    if (publicKind && isCloudinaryEnabled()) {
+    if (cloudPublic) {
       const result = await uploadCloudinaryBuffer(buffer, {
         folder: env.cloudinaryFolder + "/shared",
         publicId: mediaId,
         resourceType: kind === "video" ? "video" : "image",
       });
       publicUrl = result.secure_url;
+      if (durable && !cloudMediaUrl(publicUrl)) throw new HttpError(503, 'Unexpected cloud storage response.');
     } else if (publicKind) publicUrl = "/api/v2/media/" + mediaId + "/public";
-    db.prepare(
-      "INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-    ).run(
-      mediaId,
-      userId,
-      kind,
-      detected.mime,
-      path
-        .basename(file.originalname || "file")
-        .replace(/[^a-zA-Z0-9 ._-]/g, "")
-        .slice(0, 120) || "file",
-      buffer.length,
-      target,
-      publicUrl,
-      "clean",
-      JSON.stringify(provenance),
-      now(),
-    );
+    transaction(() => {
+      db.prepare(
+        "INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      ).run(
+        mediaId, userId, kind, detected.mime,
+        path.basename(file.originalname || "file").replace(/[^a-zA-Z0-9 ._-]/g, "").slice(0, 120) || "file",
+        buffer.length, target, publicUrl, "clean", JSON.stringify(provenance), now(),
+      );
+      if (durable && !cloudPublic) saveMediaPayload(mediaId, buffer);
+    });
   } catch (error) {
-    await fs.rm(target, { force: true });
+    if (target) await fs.rm(target, { force: true });
     throw error;
   }
   return {

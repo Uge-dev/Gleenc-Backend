@@ -9,7 +9,6 @@ import { deliveryPage, receiptResponsePage, followupAdminPage, preparedAdminPage
 import { Router } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import multer from "multer";
-import path from "node:path";
 import { z } from "zod";
 import { db, transaction } from "../../db/database.js";
 import { env } from "../../config/env.js";
@@ -57,7 +56,8 @@ import {
   notify,
   audit,
 } from "../../shared/core.js";
-import { storeMedia, privateRoot } from "../../shared/media.js";
+import { storeMedia } from "../../shared/media.js";
+import { cloudMediaUrl, PUBLIC_MEDIA_KINDS, withMediaFile } from "../../shared/media-file-storage.js";
 import {
   getStorySettings, saveStorySettings, listStories, getStory, createStory, likeStory,
   replyToStory, reshareStory, syncContacts, createSocialPost, socialFeed, viewStory, storyViewers, repostSocialPost, editSocialComment, inviteCollaborator,
@@ -415,18 +415,19 @@ sharedRouter.get(
     return productComments(req.params.id, req.auth,{...page(req.query),sort:req.query.sort});
   }),
 );
-function sendAsset(res, row, attachment = false, privateInline = false) {
-  const target = path.resolve(row.private_path);
-  if (!target.startsWith(privateRoot + path.sep))
-    throw new HttpError(404, "File unavailable.");
+async function sendAsset(res, row, attachment = false, privateInline = false) {
   res.set({
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "Cache-Control": attachment || privateInline ? "private, no-store" : "public, max-age=300",
   });
+  const cloudUrl = PUBLIC_MEDIA_KINDS.has(row.kind) && cloudMediaUrl(row.public_url);
+  if (cloudUrl && !attachment) return res.redirect(302, cloudUrl);
   if (attachment) res.attachment(row.name || "download");
   res.type(row.mime_type);
-  res.sendFile(target);
+  await withMediaFile(row, target => new Promise((resolve, reject) => {
+    res.sendFile(target, { cacheControl: false, lastModified: false }, error => error && !res.headersSent && !res.destroyed ? reject(error) : resolve());
+  }), { allowPublicCloud: !!cloudUrl });
 }
 sharedRouter.get("/media/:id/public", (req, res) => {
   const row = db
@@ -439,7 +440,7 @@ sharedRouter.get("/media/:id/public", (req, res) => {
     !["image", "video", "review", "avatar", "cover"].includes(row.kind)
   )
     throw new HttpError(404, "Media not found.");
-  sendAsset(res, row);
+  return sendAsset(res, row);
 });
 sharedRouter.get('/verification-policy',run(() => tierPolicy()));
 sharedRouter.get('/social/feed',run(req => socialFeed(uid(req), req.query)));
@@ -737,7 +738,7 @@ sharedRouter.get("/media/:id/private", (req, res) => {
       .some((i) => parse(i.evidence_json, []).includes(row.id));
   if (!access) throw new HttpError(404, "Private media unavailable.");
   const inlineChatMedia = ["chat_image", "chat_video", "voice"].includes(row.kind);
-  sendAsset(res, row, !inlineChatMedia, inlineChatMedia);
+  return sendAsset(res, row, !inlineChatMedia, inlineChatMedia);
 });
 sharedRouter.use(requireEmailVerified);
 sharedRouter.put(
@@ -1241,7 +1242,7 @@ sharedRouter.get('/admin/verifications/:id/media/:mediaId',run((req,res) => {
  const submission=verification(req.params.id).submission;
  if(![...(submission.documentIds||[]),...(submission.addressEvidenceIds||[])].includes(req.params.mediaId)) throw new HttpError(404,'Evidence not found.');
  const row=db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id=? AND scan_status='clean'").get(req.params.mediaId,req.params.id);
- if(!row)throw new HttpError(404,'Evidence not found.'); sendAsset(res,row,true);
+ if(!row)throw new HttpError(404,'Evidence not found.'); return sendAsset(res,row,true);
 }));
 sharedRouter.get(
   "/admin/deletions",
