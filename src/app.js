@@ -44,6 +44,7 @@ import { earningRouter } from './routes/earning.routes.js';
 
 import { migrateShared } from './shared/migrations.js';
 import { syncLegacyPosts } from './shared/discovery.js';
+import { mobilePaymentReturnRouter } from "./routes/mobile-payment-return.routes.js";
 import { sharePreviewRouter } from "./routes/share-preview.routes.js";
 import { sharedRouter } from './routes/shared/api.routes.js';
 import { deliveryResponseOrigin } from './shared/delivery-followups.js';
@@ -140,6 +141,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.use("/share", sharePreviewRouter);
+app.use("/payment/mobile-return", mobilePaymentReturnRouter);
 app.use("/api/v2", sharedRouter);
 app.use("/api/commerce", commerceRouter);
 app.use("/api/social", socialRouter);

@@ -423,6 +423,7 @@ export function checkoutView(row) {
     currency: "NGN",
     reference: row.reference,
     authorizationUrl: row.authorization_url || null,
+    mobileReturnTarget: row.mobile_return_target || null,
     expiresAt: row.expires_at,
     method: row.provider,
     items,

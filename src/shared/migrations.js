@@ -113,6 +113,10 @@ export function migrateShared() {
     INSERT INTO shared_schema_versions(version,applied_at) VALUES(1,'${new Date().toISOString()}') ON CONFLICT(version) DO NOTHING;
   `),
   );
+  for (const table of ['shared_checkouts', 'shared_topups']) {
+    const fields = db.prepare('PRAGMA table_info(' + table + ')').all().map(row => row.name);
+    if (!fields.includes('mobile_return_target')) db.exec("ALTER TABLE " + table + " ADD COLUMN mobile_return_target TEXT NOT NULL DEFAULT ''");
+  }
   const columns = db.prepare("PRAGMA table_info(shared_social_posts)").all().map(row => row.name);
   if (!columns.includes('reposted_from_id')) db.exec("ALTER TABLE shared_social_posts ADD COLUMN reposted_from_id TEXT");
   if (!columns.includes('quote_text')) db.exec("ALTER TABLE shared_social_posts ADD COLUMN quote_text TEXT NOT NULL DEFAULT ''");

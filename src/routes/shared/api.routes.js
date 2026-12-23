@@ -1,3 +1,4 @@
+import { mobilePaymentReturnAvailable } from "../../shared/mobile-payment-return.js";
 import { sharePreviewsAvailable } from "../share-preview.routes.js";
 import { betaWalletFundingAvailable } from "../../shared/beta-wallet-guard.js";
 import { MAX_MARKUP_BPS } from "../../shared/commission-policy.js";
@@ -257,6 +258,7 @@ sharedRouter.get(
     paymentsAvailable: env.paymentProvider==='paystack' && !!env.paystackSecretKey,
     betaWalletFundingAvailable: betaWalletFundingAvailable(env),
     sharePreviewsAvailable: sharePreviewsAvailable(),
+    mobilePaymentReturnAvailable: mobilePaymentReturnAvailable(),
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
     uploadsAvailable:
       env.nodeEnv === 'test' ||
@@ -1045,7 +1047,7 @@ sharedRouter.post(
 );
 sharedRouter.post(
   "/checkouts/:id/initialize",
-  run((req) => {rejectDisabledDigitalPayment(ownedCheckout(uid(req),req.params.id));return initializeCheckout(uid(req),req.params.id);}),
+  run((req) => {rejectDisabledDigitalPayment(ownedCheckout(uid(req),req.params.id));const input=z.object({returnTarget:z.enum(["development","standalone"]).optional()}).strict().parse(req.body || {});return initializeCheckout(uid(req),req.params.id,input.returnTarget);}),
 );
 sharedRouter.post(
   "/checkouts/:id/verify",
@@ -1138,13 +1140,10 @@ sharedRouter.get(
 );
 sharedRouter.post(
   "/wallet/topups",
-  run((req) =>
-    createTopup(
-      uid(req),
-      z.object({ amountKobo: z.number() }).strict().parse(req.body).amountKobo,
-      key(req),
-    ),
-  ),
+  run((req) => {
+    const input = z.object({ amountKobo: z.number(), returnTarget: z.enum(["development","standalone"]).optional() }).strict().parse(req.body);
+    return createTopup(uid(req), input.amountKobo, key(req), input.returnTarget);
+  }),
 );
 sharedRouter.post(
   "/wallet/topups/:id/verify",

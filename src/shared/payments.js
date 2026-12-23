@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { paymentCallbackUrl, validateMobileReturnTarget } from "./mobile-payment-return.js";
 import { paymentReference, validPaystackReference } from "./paystack-reference.js";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
@@ -43,7 +44,8 @@ export async function providerRequest(route, body) {
   }
   return payload.data;
 }
-export async function initializeCheckout(userId, checkoutId) {
+export async function initializeCheckout(userId, checkoutId, returnTarget) {
+  const target = validateMobileReturnTarget(returnTarget);
   if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
     throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
   const previous = ownedCheckout(userId, checkoutId);
@@ -67,8 +69,8 @@ export async function initializeCheckout(userId, checkoutId) {
     if (!["ready", "failed"].includes(r.status) || r.expires_at <= now())
       throw new HttpError(409, "This checkout is no longer payable.");
     db.prepare(
-      "UPDATE shared_checkouts SET status='initializing',reference=? WHERE id=?",
-    ).run(validPaystackReference(r.reference) ? r.reference : paymentReference('PAY'), r.id);
+      "UPDATE shared_checkouts SET status='initializing',reference=?,mobile_return_target=? WHERE id=?",
+    ).run(validPaystackReference(r.reference) ? r.reference : paymentReference('PAY'), target, r.id);
     return { ...ownedCheckout(userId, r.id), start: true };
   });
   if (!c.start) return checkoutView(c);
@@ -79,7 +81,7 @@ export async function initializeCheckout(userId, checkoutId) {
       amount: Number(c.total_kobo),
       currency: "NGN",
       reference: c.reference,
-      callback_url: env.paystackCallbackUrl,
+      callback_url: paymentCallbackUrl(c.mobile_return_target, "checkout", c.id, c.reference),
       metadata: { checkoutId: c.id },
     });
     if (
@@ -182,7 +184,8 @@ export async function verifyCheckout(userId, checkoutId) {
     ).run(c.id);
   return checkoutView(ownedCheckout(userId, c.id));
 }
-export async function createTopup(userId, amountKobo, key) {
+export async function createTopup(userId, amountKobo, key, returnTarget) {
+  const target = validateMobileReturnTarget(returnTarget);
   if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
     throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
   money.min(10000).parse(amountKobo);
@@ -204,15 +207,15 @@ export async function createTopup(userId, amountKobo, key) {
       if (Number(old.amount_kobo) !== amountKobo)
         throw new HttpError(409, "This key was used for another amount.");
       if (old.status === 'failed' && !old.authorization_url) {
-        db.prepare("UPDATE shared_topups SET status='initializing',reference=? WHERE id=?").run(validPaystackReference(old.reference) ? old.reference : paymentReference('TOP'), old.id);
+        db.prepare("UPDATE shared_topups SET status='initializing',reference=?,mobile_return_target=? WHERE id=?").run(validPaystackReference(old.reference) ? old.reference : paymentReference('TOP'), target, old.id);
         return { ...db.prepare('SELECT * FROM shared_topups WHERE id=?').get(old.id), start: true };
       }
       return old;
     }
     const topupId = id("topup");
     db.prepare(
-      "INSERT INTO shared_topups(id,user_id,amount_kobo,reference,idempotency_key,status,created_at) VALUES(?,?,?,?,?,'initializing',?)",
-    ).run(topupId, userId, amountKobo, paymentReference("TOP"), key, now());
+      "INSERT INTO shared_topups(id,user_id,amount_kobo,reference,idempotency_key,status,created_at,mobile_return_target) VALUES(?,?,?,?,?,'initializing',?,?)",
+    ).run(topupId, userId, amountKobo, paymentReference("TOP"), key, now(), target);
     return {
       ...db.prepare("SELECT * FROM shared_topups WHERE id=?").get(topupId),
       start: true,
@@ -226,7 +229,7 @@ export async function createTopup(userId, amountKobo, key) {
       amount: amountKobo,
       currency: "NGN",
       reference: row.reference,
-      callback_url: env.paystackCallbackUrl,
+      callback_url: paymentCallbackUrl(row.mobile_return_target, "topup", row.id, row.reference),
     }); } catch (error) {
       if (error.providerRejected) db.prepare("UPDATE shared_topups SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(row.id, row.reference);
       throw error;
@@ -244,6 +247,7 @@ export async function createTopup(userId, amountKobo, key) {
     amountKobo: Number(row.amount_kobo),
     status: row.status,
     authorizationUrl: row.authorization_url,
+    mobileReturnTarget: row.mobile_return_target || null,
   };
 }
 export async function verifyTopup(userId, topupId) {
