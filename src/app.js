@@ -5,7 +5,8 @@ import helmet from "helmet";
 import crypto from "node:crypto";
 import path from "node:path";
 import { env } from "./config/env.js";
-import { cleanExpiredSessions } from "./db/database.js";
+import { cleanExpiredSessions, db } from "./db/database.js";
+import { assertBetaWalletIsolation } from "./shared/beta-wallet-guard.js";
 import { runStage3Migrations } from "./db/stage3-migrations.js";
 import { optionalAuth } from "./middleware/auth.js";
 import {
@@ -52,6 +53,7 @@ cleanExpiredSessions();
 runStage3Migrations();
 runCommerceMigrations();
 migrateShared();
+assertBetaWalletIsolation(db, env);
 syncLegacyPosts();
 
 function normalizeCorsOrigin(value) {

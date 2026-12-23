@@ -1,3 +1,4 @@
+import { paymentReference } from './paystack-reference.js';
 import { referralTerms } from './commission-policy.js';
 import { assertListingTier, verification } from './verification.js';
 import { physicalEscrowPolicy } from './escrow-policy.js';
@@ -388,7 +389,7 @@ export function beginCheckout(userId, raw, key) {
       total,
       "ready",
       input.method,
-      id("PAY"),
+      paymentReference("PAY"),
       new Date(Date.now() + (quotes.some(q => q.product?.presentation === "video" && ["menu","pack_extras"].includes(q.product?.ordering?.format)) ? 10 : 30) * 60000).toISOString(),
       now(),
     );

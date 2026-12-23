@@ -1,3 +1,4 @@
+import { betaWalletFundingAvailable } from "../../shared/beta-wallet-guard.js";
 import { MAX_MARKUP_BPS } from "../../shared/commission-policy.js";
 import { requestEmailCode, verifyEmailCode } from "../../services/email-code.service.js";
 import { googleConfigured,startGoogle,googleCallback,finishGoogle } from '../../shared/google-flow.js';
@@ -253,6 +254,7 @@ sharedRouter.get(
     digitalNativeBilling: false,
     appleSignInAvailable: !!(process.env.APPLE_CLIENT_IDS||'').trim(),
     paymentsAvailable: env.paymentProvider==='paystack' && !!env.paystackSecretKey,
+    betaWalletFundingAvailable: betaWalletFundingAvailable(env),
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
     uploadsAvailable:
       env.nodeEnv === 'test' ||

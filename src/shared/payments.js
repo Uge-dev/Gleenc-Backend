@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { paymentReference, validPaystackReference } from "./paystack-reference.js";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
@@ -20,29 +21,37 @@ export async function providerRequest(route, body) {
     !(env.paystackMode === "test" && env.allowPaystackTestKeysInProduction)
   )
     throw new HttpError(503, "Live payment credentials are required.");
-  const response = await fetch(
-    (env.paystackBaseUrl || "https://api.paystack.co") + route,
-    {
+  let response;
+  try {
+    response = await fetch((env.paystackBaseUrl || "https://api.paystack.co") + route, {
       method: body ? "POST" : "GET",
-      headers: {
-        Authorization: "Bearer " + env.paystackSecretKey,
-        "Content-Type": "application/json",
-      },
-      ...(body ? { body: json(body) } : {}),
-      signal: AbortSignal.timeout(15000),
-    },
-  );
-  const payload = await response.json();
-  if (!response.ok || payload.status !== true)
-    throw new HttpError(
-      502,
-      "The payment provider could not complete this request.",
-    );
+      headers: { Authorization: "Bearer " + env.paystackSecretKey, "Content-Type": "application/json" },
+      ...(body ? { body: json(body) } : {}), signal: AbortSignal.timeout(15000),
+    });
+  } catch { throw new HttpError(503, "Paystack could not be reached. Check the payment status before retrying."); }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.status !== true) {
+    const message = String(payload.message || '');
+    const missing = route.startsWith('/transaction/verify/') && (response.status === 404 || ([400, 422].includes(response.status) && /(?:transaction reference not found|invalid (?:transaction )?reference|transaction not found)/i.test(message)));
+    const invalidReference = /invalid (?:transaction )?reference|reference.*(?:alphanumeric|characters)/i.test(message);
+    const authError = [401, 403].includes(response.status);
+    // Never expose the provider's raw body (it may contain customer information).
+    const error = new HttpError(502, authError ? 'Paystack rejected the server credentials. Contact support.' : invalidReference ? 'Paystack rejected the payment reference. Retry with a new checkout.' : missing ? 'Paystack has no record of this reference.' : 'Paystack could not complete this request. Check payment status before retrying.');
+    error.providerMissing = missing;
+    error.providerRejected = authError || invalidReference;
+    throw error;
+  }
   return payload.data;
 }
 export async function initializeCheckout(userId, checkoutId) {
   if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
     throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
+  const previous = ownedCheckout(userId, checkoutId);
+  if (previous.provider === 'paystack' && previous.status === 'initializing' && !previous.authorization_url && !validPaystackReference(previous.reference)) {
+    // Only repair an old incompatible reference after Paystack confirms no
+    // transaction exists. Never replace an issued authorization or paid reference.
+    await verifyCheckout(userId, checkoutId);
+  }
   const c = transaction(() => {
     lockUsers([userId]);
     const r = ownedCheckout(userId, checkoutId);
@@ -58,9 +67,9 @@ export async function initializeCheckout(userId, checkoutId) {
     if (!["ready", "failed"].includes(r.status) || r.expires_at <= now())
       throw new HttpError(409, "This checkout is no longer payable.");
     db.prepare(
-      "UPDATE shared_checkouts SET status='initializing' WHERE id=?",
-    ).run(r.id);
-    return { ...r, start: true };
+      "UPDATE shared_checkouts SET status='initializing',reference=? WHERE id=?",
+    ).run(validPaystackReference(r.reference) ? r.reference : paymentReference('PAY'), r.id);
+    return { ...ownedCheckout(userId, r.id), start: true };
   });
   if (!c.start) return checkoutView(c);
   const user = db.prepare("SELECT email FROM users WHERE id=?").get(userId);
@@ -84,7 +93,8 @@ export async function initializeCheckout(userId, checkoutId) {
   } catch (error) {
     // The provider may have initialized before a timeout. Preserve the reference;
     // never release reserved inventory or create a new charge automatically.
-    notify(userId, "payment", c.id, "", { status: "verification_required" });
+    if (error.providerRejected) db.prepare("UPDATE shared_checkouts SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(c.id, c.reference);
+    else notify(userId, "payment", c.id, "", { status: "verification_required" });
     throw error;
   }
   return checkoutView(ownedCheckout(userId, c.id));
@@ -137,10 +147,16 @@ export function applyCharge(data) {
   return true;
 }
 export async function verifyCheckout(userId, checkoutId) {
-  const c = ownedCheckout(userId, checkoutId),
-    data = await providerRequest(
-      "/transaction/verify/" + encodeURIComponent(c.reference),
-    );
+  const c = ownedCheckout(userId, checkoutId);
+  let data;
+  try { data = await providerRequest('/transaction/verify/' + encodeURIComponent(c.reference)); }
+  catch (error) {
+    if (error.providerMissing && !validPaystackReference(c.reference) && c.status === 'initializing' && !c.authorization_url) {
+      db.prepare("UPDATE shared_checkouts SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(c.id, c.reference);
+      return checkoutView(ownedCheckout(userId, c.id));
+    }
+    throw error;
+  }
   if (data.reference !== c.reference)
     throw new HttpError(409, "Provider reference mismatch.");
   if (data.status === "success") applyCharge(data);
@@ -175,6 +191,8 @@ export async function createTopup(userId, amountKobo, key) {
     .max(100)
     .regex(/^[A-Za-z0-9_-]+$/)
     .parse(key);
+  const previous = db.prepare('SELECT * FROM shared_topups WHERE user_id=? AND idempotency_key=?').get(userId, key);
+  if (previous?.status === 'initializing' && !previous.authorization_url && !validPaystackReference(previous.reference)) await verifyTopup(userId, previous.id);
   let row = transaction(() => {
     lockUsers([userId]);
     const old = db
@@ -185,12 +203,16 @@ export async function createTopup(userId, amountKobo, key) {
     if (old) {
       if (Number(old.amount_kobo) !== amountKobo)
         throw new HttpError(409, "This key was used for another amount.");
+      if (old.status === 'failed' && !old.authorization_url) {
+        db.prepare("UPDATE shared_topups SET status='initializing',reference=? WHERE id=?").run(validPaystackReference(old.reference) ? old.reference : paymentReference('TOP'), old.id);
+        return { ...db.prepare('SELECT * FROM shared_topups WHERE id=?').get(old.id), start: true };
+      }
       return old;
     }
     const topupId = id("topup");
     db.prepare(
       "INSERT INTO shared_topups(id,user_id,amount_kobo,reference,idempotency_key,status,created_at) VALUES(?,?,?,?,?,'initializing',?)",
-    ).run(topupId, userId, amountKobo, id("TOP"), key, now());
+    ).run(topupId, userId, amountKobo, paymentReference("TOP"), key, now());
     return {
       ...db.prepare("SELECT * FROM shared_topups WHERE id=?").get(topupId),
       start: true,
@@ -198,14 +220,18 @@ export async function createTopup(userId, amountKobo, key) {
   });
   if (row.start) {
     const u = db.prepare("SELECT email FROM users WHERE id=?").get(userId);
-    const data = await providerRequest("/transaction/initialize", {
+    let data;
+    try { data = await providerRequest("/transaction/initialize", {
       email: u.email,
       amount: amountKobo,
       currency: "NGN",
       reference: row.reference,
       callback_url: env.paystackCallbackUrl,
-    });
-    if (data.reference !== row.reference)
+    }); } catch (error) {
+      if (error.providerRejected) db.prepare("UPDATE shared_topups SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(row.id, row.reference);
+      throw error;
+    }
+    if (data.reference !== row.reference || !/^https:\/\//.test(data.authorization_url || ''))
       throw new HttpError(502, "Invalid top-up reference.");
     db.prepare(
       "UPDATE shared_topups SET authorization_url=?,status='pending' WHERE id=?",
@@ -225,12 +251,19 @@ export async function verifyTopup(userId, topupId) {
     .prepare("SELECT * FROM shared_topups WHERE id=? AND user_id=?")
     .get(topupId, userId);
   if (!row) throw new HttpError(404, "Top-up not found.");
-  const data = await providerRequest(
-    "/transaction/verify/" + encodeURIComponent(row.reference),
-  );
+  let data;
+  try { data = await providerRequest('/transaction/verify/' + encodeURIComponent(row.reference)); }
+  catch (error) {
+    if (error.providerMissing && !validPaystackReference(row.reference) && row.status === 'initializing' && !row.authorization_url) {
+      db.prepare("UPDATE shared_topups SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(row.id, row.reference);
+      return { id: row.id, status: 'failed' };
+    }
+    throw error;
+  }
   if (data.reference !== row.reference)
     throw new HttpError(409, "Reference mismatch.");
   if (data.status === "success") applyCharge(data);
+  else if (['failed','abandoned','reversed'].includes(data.status)) db.prepare("UPDATE shared_topups SET status='failed',authorization_url='' WHERE id=? AND status<>'paid'").run(row.id);
   return {
     id: row.id,
     status: db
@@ -284,7 +317,7 @@ export async function requestWithdrawal(userId, amountKobo, key) {
       userId,
       key,
       amountKobo,
-      id("TRF"),
+      paymentReference("TRF"),
       bank.recipient_code,
       now(),
     );
