@@ -1,3 +1,4 @@
+import { sharePreviewsAvailable } from "../share-preview.routes.js";
 import { betaWalletFundingAvailable } from "../../shared/beta-wallet-guard.js";
 import { MAX_MARKUP_BPS } from "../../shared/commission-policy.js";
 import { requestEmailCode, verifyEmailCode } from "../../services/email-code.service.js";
@@ -255,6 +256,7 @@ sharedRouter.get(
     appleSignInAvailable: !!(process.env.APPLE_CLIENT_IDS||'').trim(),
     paymentsAvailable: env.paymentProvider==='paystack' && !!env.paystackSecretKey,
     betaWalletFundingAvailable: betaWalletFundingAvailable(env),
+    sharePreviewsAvailable: sharePreviewsAvailable(),
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
     uploadsAvailable:
       env.nodeEnv === 'test' ||

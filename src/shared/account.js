@@ -4,7 +4,8 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
 import { HttpError } from "../lib/http-error.js";
-import { serializeUser } from "../lib/serializers.js";
+import { findStoreByOwnerId } from "../repositories/store.repository.js";
+import { serializeStore, serializeUser } from "../lib/serializers.js";
 import { deleteSessionsForUser } from "../lib/session.js";
 import {
   completeAccountProfile,
@@ -41,6 +42,7 @@ export function account(userId) {
   if (u.email_verified) accountEvent(userId, "email-verified");
   return {
     user: serializeUser(u),
+    store: serializeStore(findStoreByOwnerId(userId)),
     selling: getFulfillmentSettings(userId),
     profile: parse(
       db

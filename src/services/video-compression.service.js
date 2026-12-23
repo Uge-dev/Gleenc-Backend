@@ -84,15 +84,15 @@ export async function compressVideoBuffer(buffer, extension, options = {}) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await fs.rm(output, { force: true });
       await run(executable('ffmpeg'), [
-        "-y", "-loglevel", "error", ...(trimStart ? ["-ss", String(trimStart)] : []), "-i", input, ...(trimDuration !== null ? ["-t", String(trimDuration)] : []),
+        "-y", "-loglevel", "error", "-filter_threads", "1", ...(trimStart ? ["-ss", String(trimStart)] : []), "-i", input, ...(trimDuration !== null ? ["-t", String(trimDuration)] : []),
         "-map", "0:v:0", "-map", "0:a?",
-        "-vf", "scale=w='min(1280,iw)':h=-2",
-        "-c:v", "libx264", "-preset", "veryfast",
+        "-vf", options.fastMobile ? "scale=w='max(2,trunc(iw*min(1,min(960/iw,960/ih))/2)*2)':h='max(2,trunc(ih*min(1,min(960/iw,960/ih))/2)*2)'" : "scale=w='min(1280,iw)':h=-2",
+        "-c:v", "libx264", "-preset", options.fastMobile ? "superfast" : "veryfast", "-threads", "2",
         "-b:v", String(videoRate), "-maxrate", String(videoRate), "-bufsize", String(videoRate * 2),
         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", output,
       ]);
       const stat = await fs.stat(output);
-      if (stat.size <= maxOutputBytes && (stat.size <= targetBytes || stat.size < buffer.length || extension === "webm"))
+      if (stat.size <= maxOutputBytes)
         return await fs.readFile(output);
       videoRate = Math.max(64_000, Math.floor(videoRate * Math.min(0.72, targetBytes / stat.size * 0.92)));
     }

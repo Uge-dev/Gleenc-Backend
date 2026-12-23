@@ -211,6 +211,7 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     if (kind === "video" || kind === "chat_video") {
       buffer = await compressVideoBuffer(buffer, detected.extension, {
         maxBytes: (scope === 'product' ? 20 : 10) * 1024 * 1024,
+        fastMobile: scope === 'story' || scope === 'social',
         maxDuration: scope === 'product' || scope === 'chat' ? undefined : scope === 'story' ? 90 : 120,
         ...(scope === 'story' ? { trimStart: trim.startSeconds, trimDuration: trim.durationSeconds } : {}),
       });
