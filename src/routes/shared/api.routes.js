@@ -120,6 +120,7 @@ import {
   initializeCheckout,
   verifyCheckout,
   createTopup,
+  listTopups,
   verifyTopup,
   requestWithdrawal,
   verifyWithdrawal,
@@ -259,6 +260,7 @@ sharedRouter.get(
     betaWalletFundingAvailable: betaWalletFundingAvailable(env),
     sharePreviewsAvailable: sharePreviewsAvailable(),
     mobilePaymentReturnAvailable: mobilePaymentReturnAvailable(),
+    walletTopupHistoryAvailable: true,
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
     uploadsAvailable:
       env.nodeEnv === 'test' ||
@@ -1137,6 +1139,10 @@ sharedRouter.put(
 sharedRouter.get(
   "/wallet",
   run((req) => walletView(uid(req))),
+);
+sharedRouter.get(
+  "/wallet/topups",
+  run((req) => listTopups(uid(req), req.query)),
 );
 sharedRouter.post(
   "/wallet/topups",

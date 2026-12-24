@@ -425,6 +425,7 @@ export function checkoutView(row) {
     authorizationUrl: row.authorization_url || null,
     mobileReturnTarget: row.mobile_return_target || null,
     expiresAt: row.expires_at,
+    createdAt: row.created_at,
     method: row.provider,
     items,
     shipments: [...groups.values()],

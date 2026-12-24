@@ -5,7 +5,7 @@ import { z } from "zod";
 import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
 import { HttpError } from "../lib/http-error.js";
-import { id, now, json, parse, lockUsers, money, notify } from "./core.js";
+import { id, now, json, parse, lockUsers, money, notify, page } from "./core.js";
 import {
   ownedCheckout,
   checkoutView,
@@ -250,11 +250,21 @@ export async function createTopup(userId, amountKobo, key, returnTarget) {
     mobileReturnTarget: row.mobile_return_target || null,
   };
 }
+/** Private, paginated history, excluding provider checkout URLs and keys. */
+export function listTopups(userId, query = {}) {
+  if (!userId) throw new HttpError(401, 'Sign in to view your wallet payments.');
+  const {limit,offset}=page(query);
+  return db.prepare('SELECT id,reference,amount_kobo,status,created_at FROM shared_topups WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?').all(userId,limit,offset).map(row => ({
+    id:row.id, reference:row.reference, amountKobo:Number(row.amount_kobo), status:row.status, createdAt:row.created_at,
+  }));
+}
 export async function verifyTopup(userId, topupId) {
   const row = db
     .prepare("SELECT * FROM shared_topups WHERE id=? AND user_id=?")
     .get(topupId, userId);
   if (!row) throw new HttpError(404, "Top-up not found.");
+  // A paid record is already reconciled; history recovery needs no second credit.
+  if (row.status === "paid") return { id: row.id, status: "paid" };
   let data;
   try { data = await providerRequest('/transaction/verify/' + encodeURIComponent(row.reference)); }
   catch (error) {
