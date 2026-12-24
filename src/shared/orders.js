@@ -16,8 +16,10 @@ import {
 import { walletChange, releaseCheckoutStock, changeStock } from "./checkout.js";
 import { ownedMedia } from "./media.js";
 import { providerRequest } from "./payments.js";
+import { verifyProviderRefundRecord } from "./provider-refunds.js";
 import { createProductLabels, decryptLabel, hashDeliveryPin } from './package-labels.js';
 import { payoutEligibleAt } from './escrow-policy.js';
+import { assertWalletBalanced, assertEscrowCredit, recordFinanceAttempt, financeRetryBefore, claimProviderRefund } from './finance.js';
 import { orderFollowupContact } from './delivery-contact.js';
 import { queueWhatsAppArrival } from './whatsapp-delivery.js';
 export function ownedOrderV2(userId, orderId, side = "either") {
@@ -508,112 +510,97 @@ export function confirmV2(userId, orderId, packageId, body) {
     );
   return result;
 }
+function settlementHold(sellerId, promoterId) {
+  return db.prepare("SELECT user_id FROM shared_wallet_holds WHERE user_id IN (?,?) AND reason<>'seller_refund_liability'").get(sellerId,promoterId||sellerId);
+}
+const openDispute = lineId => db.prepare("SELECT id FROM shared_issues WHERE line_id=? AND status IN ('open','refund_pending')").get(lineId);
+const released = lineId => db.prepare("SELECT id FROM shared_ledger WHERE event_key=?").get("release:"+lineId);
+function releaseLine(id) {
+  return transaction(() => {
+    const select="SELECT l.*,o.seller_id,o.buyer_id,o.status AS order_status,c.status AS checkout_status FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id JOIN shared_checkouts c ON c.id=o.checkout_id WHERE l.id=?";
+    let row=db.prepare(select).get(id);
+    if(!row)return false;
+    lockUsers([row.seller_id,row.promoter_id,row.buyer_id]);
+    row=db.prepare(select).get(id);
+    if(row.checkout_status!=='paid' || !['paid','completed'].includes(row.order_status) ||
+       !row.fulfilled_at || !row.eligible_at || row.refund_state || released(id) ||
+       settlementHold(row.seller_id,row.promoter_id) || openDispute(id))return false;
+    const cutoff=Math.max(Date.parse(row.eligible_at),Date.parse(payoutEligibleAt(parse(row.snapshot_json),row.fulfilled_at)));
+    if(!Number.isFinite(cutoff))throw new Error('Invalid escrow deadline');
+    if(cutoff>Date.parse(row.eligible_at))db.prepare("UPDATE shared_order_lines SET eligible_at=? WHERE id=?").run(new Date(cutoff).toISOString(),row.id);
+    if(cutoff>Date.now())return false;
+    assertWalletBalanced(row.seller_id);
+    assertEscrowCredit(row.seller_id,'sale:'+id,Number(row.seller_kobo),id);
+    if(row.promoter_id){
+      assertWalletBalanced(row.promoter_id);
+      assertEscrowCredit(row.promoter_id,'commission:'+id,Number(row.commission_kobo),id);
+    }
+    walletChange(row.seller_id,'held',-Number(row.seller_kobo),'release-held:'+id,id);
+    walletChange(row.seller_id,'available',Number(row.seller_kobo),'release:'+id,id);
+    if(row.promoter_id){
+      walletChange(row.promoter_id,'held',-Number(row.commission_kobo),'commission-release-held:'+id,id);
+      walletChange(row.promoter_id,'available',Number(row.commission_kobo),'commission-release:'+id,id);
+    }
+    return true;
+  });
+}
+function releaseOrderDelivery(id) {
+  return transaction(()=>{
+    const select="SELECT o.*,c.status AS checkout_status FROM shared_orders o JOIN shared_checkouts c ON c.id=o.checkout_id WHERE o.id=?";
+    let order=db.prepare(select).get(id);
+    if(!order)return false;
+    lockUsers([order.buyer_id,order.seller_id]);
+    order=db.prepare(select).get(id);
+    if(order.checkout_status!=='paid'||!['paid','completed'].includes(order.status)||!Number(order.delivery_kobo)||settlementHold(order.seller_id))return false;
+    if(db.prepare("SELECT id FROM shared_ledger WHERE event_key IN (?,?)").get('delivery-release:'+id,'delivery-refund-held:'+id))return false;
+    const items=lines(id);
+    if(!items.length || !items.some(l=>l.refund_state!=='refunded') ||
+       !items.every(l=>!openDispute(l.id) && (l.refund_state==='refunded' || (!l.refund_state && released(l.id)))))return false;
+    assertWalletBalanced(order.seller_id);
+    assertEscrowCredit(order.seller_id,'delivery:'+id,Number(order.delivery_kobo));
+    walletChange(order.seller_id,'held',-Number(order.delivery_kobo),'delivery-release-held:'+id);
+    walletChange(order.seller_id,'available',Number(order.delivery_kobo),'delivery-release:'+id);
+    return true;
+  });
+}
 export function releaseEligible() {
-  const candidates = db
-    .prepare(
-      "SELECT l.id,o.buyer_id,o.seller_id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id WHERE l.fulfilled_at IS NOT NULL AND l.eligible_at<=? AND l.refund_state='' AND NOT EXISTS(SELECT 1 FROM shared_issues i WHERE i.line_id=l.id AND i.status IN ('open','refund_pending')) AND NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key='release:' || l.id) ORDER BY l.eligible_at LIMIT 100",
-    )
-    .all(now());
-  for (const c of candidates)
-    transaction(() => {
-      let row = db
-        .prepare(
-          "SELECT l.*,o.seller_id,o.buyer_id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id WHERE l.id=?",
-        )
-        .get(c.id);
-      lockUsers([row.seller_id, row.promoter_id, row.buyer_id]);
-      row = db
-        .prepare(
-          "SELECT l.*,o.seller_id,o.buyer_id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id WHERE l.id=?",
-        )
-        .get(c.id);
-      if (!row.fulfilled_at || !row.eligible_at) return;
-      const cutoff = Math.max(
-        Date.parse(row.eligible_at),
-        Date.parse(payoutEligibleAt(parse(row.snapshot_json), row.fulfilled_at)),
-      );
-      if (Number.isFinite(cutoff) && cutoff > Date.parse(row.eligible_at))
-        db.prepare("UPDATE shared_order_lines SET eligible_at=? WHERE id=?").run(new Date(cutoff).toISOString(), row.id);
-      if (
-        !Number.isFinite(cutoff) || cutoff > Date.now() ||
-        row.refund_state ||
-        db
-          .prepare(
-            "SELECT user_id FROM shared_wallet_holds WHERE user_id IN (?,?) AND reason<>'seller_refund_liability'",
-          )
-          .get(row.seller_id, row.promoter_id || row.seller_id) ||
-        db
-          .prepare(
-            "SELECT id FROM shared_issues WHERE line_id=? AND status IN ('open','refund_pending')",
-          )
-          .get(row.id)
-      )
-        return;
-      if (
-        !db
-          .prepare("SELECT id FROM shared_ledger WHERE event_key=?")
-          .get("release:" + row.id)
-      ) {
-        walletChange(
-          row.seller_id,
-          "held",
-          -Number(row.seller_kobo),
-          "release-held:" + row.id,
-          row.id,
-        );
-        walletChange(
-          row.seller_id,
-          "available",
-          Number(row.seller_kobo),
-          "release:" + row.id,
-          row.id,
-        );
-        if (row.promoter_id) {
-          walletChange(
-            row.promoter_id,
-            "held",
-            -Number(row.commission_kobo),
-            "commission-release-held:" + row.id,
-            row.id,
-          );
-          walletChange(
-            row.promoter_id,
-            "available",
-            Number(row.commission_kobo),
-            "commission-release:" + row.id,
-            row.id,
-          );
-        }
-      }
-      const o = db
-        .prepare("SELECT * FROM shared_orders WHERE id=?")
-        .get(row.order_id);
-      if (
-        o.status === "completed" &&
-        Number(o.delivery_kobo) &&
-        lines(o.id).every(
-          (l) =>
-            l.refund_state === "refunded" ||
-            db
-              .prepare("SELECT id FROM shared_ledger WHERE event_key=?")
-              .get("release:" + l.id),
-        )
-      ) {
-        walletChange(
-          row.seller_id,
-          "held",
-          -Number(o.delivery_kobo),
-          "delivery-release-held:" + o.id,
-        );
-        walletChange(
-          row.seller_id,
-          "available",
-          Number(o.delivery_kobo),
-          "delivery-release:" + o.id,
-        );
-      }
-      sweepSellerLiabilities(row.seller_id);
-    });
+  const batch = {linesReleased:0,deliveryReleased:0,failed:0};
+  const candidates=db.prepare(`SELECT l.id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id JOIN shared_checkouts c ON c.id=o.checkout_id
+    LEFT JOIN shared_finance_attempts a ON a.kind='line' AND a.target_id=l.id
+    WHERE c.status='paid' AND o.status IN ('paid','completed') AND l.fulfilled_at IS NOT NULL AND l.eligible_at<=? AND l.refund_state=''
+    AND NOT EXISTS(SELECT 1 FROM shared_issues i WHERE i.line_id=l.id AND i.status IN ('open','refund_pending'))
+    AND NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key='release:'||l.id)
+    AND NOT EXISTS(SELECT 1 FROM shared_wallet_holds h WHERE h.user_id IN (o.seller_id,COALESCE(l.promoter_id,o.seller_id)) AND h.reason<>'seller_refund_liability')
+    AND (a.last_attempt_at IS NULL OR a.last_error='' OR a.last_attempt_at<=?) ORDER BY l.eligible_at,l.id LIMIT 100`).all(now(),financeRetryBefore());
+  for(const row of candidates){
+    try {if(releaseLine(row.id)){batch.linesReleased++;recordFinanceAttempt('line',row.id);}}
+    catch(error){batch.failed++;recordFinanceAttempt('line',row.id,error);}
+  }
+  // Revisit delivery independently: the final outstanding item may have been
+  // refunded after the other items were released on an earlier worker pass.
+  const deliveries=db.prepare(`SELECT o.id FROM shared_orders o JOIN shared_checkouts c ON c.id=o.checkout_id
+    LEFT JOIN shared_finance_attempts a ON a.kind='delivery' AND a.target_id=o.id
+    WHERE c.status='paid' AND o.status IN ('paid','completed') AND o.delivery_kobo>0
+    AND NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key IN ('delivery-release:'||o.id,'delivery-refund-held:'||o.id))
+    AND EXISTS(SELECT 1 FROM shared_order_lines l WHERE l.order_id=o.id AND l.refund_state<>'refunded')
+    AND NOT EXISTS(SELECT 1 FROM shared_order_lines l WHERE l.order_id=o.id AND (EXISTS(SELECT 1 FROM shared_issues i WHERE i.line_id=l.id AND i.status IN ('open','refund_pending')) OR (l.refund_state<>'refunded' AND (l.refund_state<>'' OR NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key='release:'||l.id)))))
+    AND NOT EXISTS(SELECT 1 FROM shared_wallet_holds h WHERE h.user_id=o.seller_id AND h.reason<>'seller_refund_liability')
+    AND (a.last_attempt_at IS NULL OR a.last_error='' OR a.last_attempt_at<=?) ORDER BY o.created_at,o.id LIMIT 100`).all(financeRetryBefore());
+  for(const row of deliveries){
+    try {if(releaseOrderDelivery(row.id)){batch.deliveryReleased++;recordFinanceAttempt('delivery',row.id);}}
+    catch(error){batch.failed++;recordFinanceAttempt('delivery',row.id,error);}
+  }
+  // Withdrawals stay blocked by the existing liability hold. Sweep from newly
+  // released or otherwise available funds, even when no new line settles.
+  for(const row of db.prepare(`SELECT l.seller_id FROM shared_seller_liabilities l
+    LEFT JOIN shared_finance_attempts a ON a.kind='liability' AND a.target_id=l.seller_id WHERE l.status='open'
+    AND NOT EXISTS(SELECT 1 FROM shared_wallet_holds h WHERE h.user_id=l.seller_id AND h.reason<>'seller_refund_liability')
+    AND (a.last_attempt_at IS NULL OR a.last_error='' OR a.last_attempt_at<=?)
+    GROUP BY l.seller_id,a.last_attempt_at ORDER BY COALESCE(a.last_attempt_at,''),l.seller_id LIMIT 100`).all(financeRetryBefore())){
+    try {transaction(()=>{lockUsers([row.seller_id,...db.prepare("SELECT promoter_id FROM shared_seller_liabilities WHERE seller_id=? AND status='open'").all(row.seller_id).map(x=>x.promoter_id)]);if(settlementHold(row.seller_id))return;assertWalletBalanced(row.seller_id);sweepSellerLiabilities(row.seller_id);});recordFinanceAttempt('liability',row.seller_id);}
+    catch(error){batch.failed++;recordFinanceAttempt('liability',row.seller_id,error);}
+  }
+  return batch;
 }
 export function openIssue(userId, lineId, body) {
   const input = z
@@ -801,6 +788,9 @@ function sweepSellerLiabilities(sellerId) {
   const liabilities = db.prepare("SELECT * FROM shared_seller_liabilities WHERE seller_id=? AND status='open' ORDER BY created_at,id").all(sellerId);
   for (const liability of liabilities) {
     lockUsers([sellerId, liability.promoter_id]);
+    if(settlementHold(sellerId))continue;
+    assertWalletBalanced(sellerId);
+    if(liability.promoter_id)assertWalletBalanced(liability.promoter_id);
     const due = Number(liability.seller_kobo) + Number(liability.promoter_kobo) + Number(liability.delivery_kobo);
     const recovered = Number(liability.recovered_kobo);
     const available = Number(db.prepare('SELECT available_kobo FROM shared_wallet_accounts WHERE user_id=?').get(sellerId)?.available_kobo || 0);
@@ -941,26 +931,20 @@ export async function processRefund(refundId) {
         amount: Number(r.amount_kobo),
         merchant_note: r.id,
       });
-      db.prepare(
-        "UPDATE shared_refunds SET provider_id=?,status='pending' WHERE id=?",
-      ).run(String(result.id), r.id);
+      claimProviderRefund('refund',r.id,result.id);
     } catch {
       db.prepare(
-        "UPDATE shared_refunds SET status='needs_reconciliation' WHERE id=?",
+        "UPDATE shared_refunds SET status='needs_reconciliation' WHERE id=? AND status='submitting'",
       ).run(r.id);
     }
   }
   const fresh = db.prepare("SELECT * FROM shared_refunds WHERE id=?").get(r.id);
   if (fresh.provider_id) {
-    const result = await providerRequest(
-      "/refund/" + encodeURIComponent(fresh.provider_id),
-    );
-    if (
-      result.status === "processed" &&
-      result.transaction?.reference === r.reference &&
-      Number(result.amount) === Number(r.amount_kobo)
-    )
+    const result=await verifyProviderRefundRecord(fresh.provider_id,r.id,r.reference,r.amount_kobo);
+    if(result.status==='processed') {
+      claimProviderRefund('refund',r.id,fresh.provider_id);
       applyRefund(r.id);
+    }
   }
 }
 export function receiptView(userId, orderId) {

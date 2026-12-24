@@ -110,7 +110,7 @@ test('escrow policy uses paid-order category and tier and preserves existing phy
 });
 
 test('escrow worker observes persisted deadlines, disputes, and idempotent release', () => {
-  walletChange('seller', 'held', 600, 'fixture-held');
+  for(const [id,amount] of [['rice',200],['meat',300],['water',100]])walletChange('seller','held',amount,'sale:'+id,id);
   releaseEligible();
   assert.equal(walletView('seller').availableKobo, 0);
   // Advance the meal fulfilment timestamps to seven hours ago.

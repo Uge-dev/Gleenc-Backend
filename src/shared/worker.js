@@ -1,3 +1,4 @@
+import { recordFinanceAttempt } from './finance.js';
 import { expireGoogleFlows } from './google-flow.js';
 import { db, transaction } from "../db/database.js";
 import { now, lockUsers } from "./core.js";
@@ -14,6 +15,7 @@ export async function runSharedJobs() {
   expireGoogleFlows();
   await cleanupExpiredStories();
   syncLegacyPosts();
+  releaseEligible();
   const expired = db
     .prepare(
       "SELECT id,buyer_id,status FROM shared_checkouts WHERE expires_at<=? AND status IN ('ready','failed','initializing','pending') ORDER BY expires_at LIMIT 100",
@@ -38,21 +40,23 @@ export async function runSharedJobs() {
   }
   for (const r of db
     .prepare(
-      "SELECT id FROM shared_refunds WHERE status IN ('queued','pending') ORDER BY created_at LIMIT 30",
+      "SELECT r.id FROM shared_refunds r LEFT JOIN shared_finance_attempts a ON a.kind='refund' AND a.target_id=r.id WHERE r.status IN ('queued','pending') ORDER BY COALESCE(a.last_attempt_at,''),r.created_at,r.id LIMIT 30",
     )
     .all()) {
     try {
       await processRefund(r.id);
-    } catch {}
+      recordFinanceAttempt('refund',r.id);
+    } catch(error) {recordFinanceAttempt('refund',r.id,error);}
   }
   for (const r of db
     .prepare(
-      "SELECT id,user_id FROM shared_transfers WHERE status='pending' ORDER BY created_at LIMIT 30",
+      "SELECT r.id,r.user_id FROM shared_transfers r LEFT JOIN shared_finance_attempts a ON a.kind='withdrawal' AND a.target_id=r.id WHERE r.status='pending' ORDER BY COALESCE(a.last_attempt_at,''),r.created_at,r.id LIMIT 30",
     )
     .all()) {
     try {
       await verifyWithdrawal(r.user_id, r.id);
-    } catch {}
+      recordFinanceAttempt('withdrawal',r.id);
+    } catch(error) {recordFinanceAttempt('withdrawal',r.id,error);}
   }
   for (const r of db
     .prepare(
@@ -65,14 +69,14 @@ export async function runSharedJobs() {
   }
   for (const r of db
     .prepare(
-      "SELECT id FROM shared_payment_recoveries WHERE status IN ('queued','pending') LIMIT 30",
+      "SELECT r.id FROM shared_payment_recoveries r LEFT JOIN shared_finance_attempts a ON a.kind='recovery' AND a.target_id=r.id WHERE r.status IN ('queued','pending') ORDER BY COALESCE(a.last_attempt_at,''),r.created_at,r.id LIMIT 30",
     )
     .all()) {
     try {
       await recoverPayment(r.id);
-    } catch {}
+      recordFinanceAttempt('recovery',r.id);
+    } catch(error) {recordFinanceAttempt('recovery',r.id,error);}
   }
-  releaseEligible();
   db.prepare("DELETE FROM shared_delivery_response_links WHERE expires_at<=?").run(now());
   await sendPushJobs();
   await sendWhatsAppDeliveryJobs();

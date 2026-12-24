@@ -15,6 +15,8 @@ export function migrateShared() {
     CREATE TABLE IF NOT EXISTS shared_message_keys (user_id TEXT NOT NULL REFERENCES users(id),request_key TEXT NOT NULL,request_hash TEXT NOT NULL,conversation_id TEXT NOT NULL,message_id TEXT NOT NULL REFERENCES messages(id),PRIMARY KEY(user_id,request_key));
     CREATE TABLE IF NOT EXISTS shared_follows (user_id TEXT NOT NULL REFERENCES users(id), target_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY(user_id,target_id));
     CREATE TABLE IF NOT EXISTS shared_topups (id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),amount_kobo BIGINT NOT NULL,reference TEXT NOT NULL UNIQUE,idempotency_key TEXT NOT NULL,status TEXT NOT NULL,authorization_url TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,UNIQUE(user_id,idempotency_key));
+    CREATE TABLE IF NOT EXISTS shared_provider_refund_links (provider_id TEXT PRIMARY KEY,kind TEXT NOT NULL,target_id TEXT NOT NULL,UNIQUE(kind,target_id));
+    CREATE TABLE IF NOT EXISTS shared_finance_attempts (kind TEXT NOT NULL,target_id TEXT NOT NULL,last_attempt_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,target_id));
     CREATE TABLE IF NOT EXISTS shared_wallet_holds (user_id TEXT PRIMARY KEY REFERENCES users(id),reason TEXT NOT NULL,created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_settings (user_id TEXT PRIMARY KEY REFERENCES users(id),data_json TEXT NOT NULL DEFAULT '{}');
     CREATE TABLE IF NOT EXISTS shared_fx_rates (rate_date TEXT PRIMARY KEY, ngn_per_usd_micros BIGINT NOT NULL CHECK(ngn_per_usd_micros>0), published_by TEXT NOT NULL REFERENCES users(id), published_at TEXT NOT NULL);

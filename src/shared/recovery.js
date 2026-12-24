@@ -1,7 +1,9 @@
 import { db, transaction } from "../db/database.js";
 import { HttpError } from "../lib/http-error.js";
-import { id, now, lockUsers, notify, audit } from "./core.js";
+import { id, now, lockUsers, notify, audit, assertAdmin } from "./core.js";
+import { claimProviderRefund } from "./finance.js";
 import { providerRequest } from "./payments.js";
+import { verifyProviderRefundRecord } from "./provider-refunds.js";
 export function queueLatePayment(checkout) {
   db.prepare(
     "INSERT INTO shared_payment_recoveries(id,checkout_id,reference,amount_kobo,status,created_at) VALUES(?,?,?,?,'queued',?) ON CONFLICT(checkout_id) DO NOTHING",
@@ -33,12 +35,10 @@ export async function recoverPayment(key) {
         amount: Number(row.amount_kobo),
         merchant_note: row.id,
       });
-      db.prepare(
-        "UPDATE shared_payment_recoveries SET status='pending',provider_id=? WHERE id=?",
-      ).run(String(data.id), row.id);
+      claimProviderRefund('recovery',row.id,data.id);
     } catch {
       db.prepare(
-        "UPDATE shared_payment_recoveries SET status='needs_reconciliation' WHERE id=?",
+        "UPDATE shared_payment_recoveries SET status='needs_reconciliation' WHERE id=? AND status='submitting'",
       ).run(row.id);
     }
   }
@@ -46,20 +46,15 @@ export async function recoverPayment(key) {
     .prepare("SELECT * FROM shared_payment_recoveries WHERE id=?")
     .get(row.id);
   if (!fresh.provider_id) return;
-  const data = await providerRequest(
-    "/refund/" + encodeURIComponent(fresh.provider_id),
-  );
-  if (data.status !== "processed") return;
-  if (
-    data.transaction?.reference !== fresh.reference ||
-    Number(data.amount) !== Number(fresh.amount_kobo)
-  )
-    throw new HttpError(409, "Refund reference or amount mismatch.");
+  const data=await verifyProviderRefundRecord(fresh.provider_id,fresh.id,fresh.reference,fresh.amount_kobo);
+  if(data.status!=='processed')return;
+  claimProviderRefund('recovery',fresh.id,fresh.provider_id);
   transaction(() => {
     const c = db
       .prepare("SELECT * FROM shared_checkouts WHERE id=?")
       .get(fresh.checkout_id);
     lockUsers([c.buyer_id]);
+    if(db.prepare("SELECT status FROM shared_payment_recoveries WHERE id=?").get(fresh.id)?.status==="processed")return;
     db.prepare(
       "UPDATE shared_payment_recoveries SET status='processed' WHERE id=?",
     ).run(fresh.id);
@@ -78,9 +73,9 @@ export async function linkProviderRefund(
   providerId,
   late = false,
 ) {
+  assertAdmin(adminId);
   if (!/^[0-9]{1,30}$/.test(String(providerId)))
     throw new HttpError(422, "Enter the provider refund ID.");
-  const table = late ? "shared_payment_recoveries" : "shared_refunds";
   const row = late
     ? db.prepare("SELECT * FROM shared_payment_recoveries WHERE id=?").get(key)
     : db
@@ -93,17 +88,8 @@ export async function linkProviderRefund(
       409,
       "This refund does not need manual reconciliation.",
     );
-  const result = await providerRequest(
-    "/refund/" + encodeURIComponent(providerId),
-  );
-  if (
-    result.transaction?.reference !== row.reference ||
-    Number(result.amount) !== Number(row.amount_kobo)
-  )
-    throw new HttpError(409, "Provider refund does not match.");
-  db.prepare(
-    `UPDATE ${table} SET provider_id=?,status='pending' WHERE id=?`,
-  ).run(String(providerId), row.id);
+  await verifyProviderRefundRecord(providerId,row.id,row.reference,row.amount_kobo);
+  claimProviderRefund(late?'recovery':'refund',row.id,providerId);
   audit(adminId, "link-provider-refund", row.id, {
     providerId: String(providerId),
   });

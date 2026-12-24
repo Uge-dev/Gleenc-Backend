@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { assertWalletBalanced } from "./finance.js";
 import { paymentCallbackUrl, validateMobileReturnTarget } from "./mobile-payment-return.js";
 import { paymentReference, validPaystackReference } from "./paystack-reference.js";
 import { z } from "zod";
@@ -322,6 +323,7 @@ export async function requestWithdrawal(userId, amountKobo, key) {
         .get(userId)
     )
       throw new HttpError(403, "Withdrawals are paused for financial review.");
+    assertWalletBalanced(userId);
     const transferId = id("withdrawal");
     walletChange(userId, "available", -amountKobo, "withdraw:" + transferId);
     db.prepare(

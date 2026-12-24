@@ -1,3 +1,4 @@
+import { earningsView } from './finance.js';
 import { paymentReference } from './paystack-reference.js';
 import { referralTerms } from './commission-policy.js';
 import { assertListingTier, verification } from './verification.js';
@@ -476,10 +477,12 @@ export function releaseCheckoutStock(c, status = "cancelled") {
 export function walletChange(userId, bucket, amount, eventKey, lineId = null) {
   if (!["available", "held"].includes(bucket) || !Number.isSafeInteger(amount))
     throw new Error("Invalid ledger mutation.");
-  if (
-    db.prepare("SELECT id FROM shared_ledger WHERE event_key=?").get(eventKey)
-  )
+  const existing = db.prepare("SELECT user_id,bucket,amount_kobo,order_line_id FROM shared_ledger WHERE event_key=?").get(eventKey);
+  if (existing) {
+    if (existing.user_id!==userId || existing.bucket!==bucket || Number(existing.amount_kobo)!==amount || (existing.order_line_id||null)!==(lineId||null))
+      throw new HttpError(409, "Ledger event conflicts with its original transaction.");
     return;
+  }
   db.prepare(
     "INSERT INTO shared_wallet_accounts(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING",
   ).run(userId);
@@ -624,6 +627,7 @@ export function walletView(userId) {
     currency: "NGN",
     availableKobo: Number(r?.available_kobo || 0),
     heldKobo: Number(r?.held_kobo || 0),
+    earnings: earningsView(userId),
     transactions: db
       .prepare(
         "SELECT id,event_key,bucket,amount_kobo,created_at FROM shared_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 100",
