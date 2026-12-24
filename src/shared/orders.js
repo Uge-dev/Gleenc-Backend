@@ -704,7 +704,7 @@ export function resolveIssue(adminId, issueId, body) {
       .prepare("SELECT * FROM shared_orders WHERE id=?")
       .get(issue.order_id);
     lockUsers([o.buyer_id, o.seller_id]);
-    if (issue.status !== "open")
+    if (db.prepare("SELECT status FROM shared_issues WHERE id=?").get(issueId)?.status !== "open")
       throw new HttpError(409, "This issue is already resolved.");
     if (data.decision === 'confirm_delivery') {
       if (!data.buyerConfirmedByPhone || data.note.length < 20 || !orderFollowupContact(o.id, false)) throw new HttpError(422, 'Record explicit receipt confirmation from the verified checkout contact and detailed call notes.');
@@ -740,6 +740,7 @@ export function resolveIssue(adminId, issueId, body) {
     } else {
       const released = !!db.prepare("SELECT id FROM shared_ledger WHERE event_key=?").get("release:" + issue.line_id);
       const line = db.prepare("SELECT * FROM shared_order_lines WHERE id=?").get(issue.line_id);
+      if (line.refund_state || db.prepare("SELECT id FROM shared_refunds WHERE line_id=?").get(issue.line_id)) throw new HttpError(409, "A refund is already recorded for this order item.");
       db.prepare(
         "UPDATE shared_issues SET status='refund_pending',resolution=? WHERE id=?",
       ).run(data.note, issueId);
@@ -1000,7 +1001,7 @@ export function replyIssue(userId, issueId, body) {
       .get(issueId, userId);
     if (!i) throw new HttpError(404, "Issue not found.");
     lockUsers([i.buyer_id, i.seller_id]);
-    if (i.status !== "open")
+    if (db.prepare("SELECT status FROM shared_issues WHERE id=?").get(issueId)?.status !== "open")
       throw new HttpError(409, "This issue is no longer open.");
     db.prepare("UPDATE shared_issues SET resolution=? WHERE id=?").run(
       json({ sellerNote: data.note, sellerAcceptsRefund: data.acceptRefund }),

@@ -30,6 +30,8 @@ import { userRouter } from "./routes/user.routes.js";
 import { notificationRouter } from "./routes/notification.routes.js";
 import { diagnosticsRouter } from "./routes/diagnostics.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
+import { adminOperationsRouter } from "./routes/admin-operations.routes.js";
+import { operationsOrigin } from "./shared/admin-operations.js";
 import { deliveryRouter } from "./routes/delivery.routes.js";
 import { kycRouter } from "./routes/kyc.routes.js";
 import { locationRouter } from "./routes/location.routes.js";
@@ -63,7 +65,7 @@ function normalizeCorsOrigin(value) {
 }
 
 const allowedCorsOrigins = new Set(
-  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin()]
+  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin()]
     .filter(Boolean)
     .map(normalizeCorsOrigin)
     .filter(Boolean),
@@ -142,6 +144,7 @@ app.get("/api/health", (_req, res) => {
 
 app.use("/share", sharePreviewRouter);
 app.use("/payment/mobile-return", mobilePaymentReturnRouter);
+app.use("/api/v2/admin/operations", adminOperationsRouter);
 app.use("/api/v2", sharedRouter);
 app.use("/api/commerce", commerceRouter);
 app.use("/api/social", socialRouter);

@@ -1,4 +1,6 @@
 import { HttpError } from "../lib/http-error.js";
+import { assertOperationsOrigin } from "../shared/admin-operations.js";
+import { operationsLoginPage } from "../shared/admin-operations-pages.js";
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import bcrypt from "bcryptjs";
@@ -167,11 +169,14 @@ function adminAuthForRequest(req) {
 }
 
 router.post("/login", adminLoginLimiter, async (req, res) => {
+  const operations = req.body?.returnTo === 'operations';
+  if (operations) assertOperationsOrigin(req.get('Origin'));
+  const loginError = (response,status,code,message) => operations ? operationsLoginPage(response,message,status) : sendAdminLoginError(response,status,code,message);
   const { email, password } = req.body || {};
   const normalizedEmail = String(email || "").trim().toLowerCase();
 
   if (!normalizedEmail || !password) {
-    return sendAdminLoginError(
+    return loginError(
       res,
       422,
       "ADMIN_LOGIN_REQUIRED",
@@ -185,7 +190,7 @@ router.post("/login", adminLoginLimiter, async (req, res) => {
     : false;
 
   if (!adminProfile || !passwordMatches) {
-    return sendAdminLoginError(
+    return loginError(
       res,
       401,
       "INVALID_ADMIN_LOGIN",
@@ -194,12 +199,16 @@ router.post("/login", adminLoginLimiter, async (req, res) => {
   }
 
   if (!adminProfile.is_active) {
-    return sendAdminLoginError(
+    return loginError(
       res,
       403,
       "ADMIN_ACCOUNT_DISABLED",
       "This admin account is disabled.",
     );
+  }
+
+  if (operations && !adminProfile.email_verified) {
+    return loginError(res, 403, "ADMIN_EMAIL_UNVERIFIED", "Verify your administrator email before using the staff console.");
   }
 
   deleteSessionsForUser(adminProfile.id);
@@ -215,6 +224,7 @@ router.post("/login", adminLoginLimiter, async (req, res) => {
     ...requestMeta(req),
   });
 
+  if (operations) return res.redirect(303, "/api/v2/admin/operations/page");
   if (req.body?.returnTo === "delivery-followups") return res.redirect(303, "/api/v2/admin/delivery-followups/page");
   res.json({
     success: true,

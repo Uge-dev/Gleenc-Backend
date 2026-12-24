@@ -403,8 +403,8 @@ export function report(userId, body) {
       .get(data.targetId, data.targetId);
   else if (data.kind === "comment")
     target = db
-      .prepare("SELECT id FROM product_comments WHERE id=?")
-      .get(data.targetId);
+      .prepare("SELECT id FROM product_comments WHERE id=? UNION SELECT id FROM shared_social_comments WHERE id=?")
+      .get(data.targetId, data.targetId);
   else if (data.kind === "review")
     target = db
       .prepare("SELECT id FROM shared_reviews WHERE id=?")

@@ -1,3 +1,4 @@
+import { resolveAdminReport } from "../../shared/admin-operations.js";
 import { mobilePaymentReturnAvailable } from "../../shared/mobile-payment-return.js";
 import { sharePreviewsAvailable } from "../share-preview.routes.js";
 import { betaWalletFundingAvailable } from "../../shared/beta-wallet-guard.js";
@@ -1299,50 +1300,7 @@ sharedRouter.get(
 );
 sharedRouter.post(
   "/admin/reports/:id/resolve",
-  run((req) => {
-    const d = z
-      .object({
-        note: z.string().trim().min(5).max(2000),
-        hide: z.boolean().default(false),
-      })
-      .strict()
-      .parse(req.body);
-    return transaction(() => {
-      const r = db
-        .prepare("SELECT * FROM shared_reports WHERE id=?")
-        .get(req.params.id);
-      if (!r) throw new HttpError(404, "Report not found.");
-      if (d.hide) {
-        if (r.kind === "post") {
-          db.prepare("UPDATE shared_posts SET active=0 WHERE id=?").run(r.target_id);
-          db.prepare("UPDATE shared_social_posts SET active=0 WHERE id=?").run(r.target_id);
-        }
-        else if (r.kind === "review")
-          db.prepare("UPDATE shared_reviews SET deleted_at=? WHERE id=?").run(
-            now(),
-            r.target_id,
-          );
-        else if (r.kind === "comment")
-          db.prepare("UPDATE product_comments SET is_deleted=1 WHERE id=?").run(
-            r.target_id,
-          );
-        else if (r.kind === "product") {
-          db.prepare("UPDATE products SET status='draft' WHERE id=?").run(
-            r.target_id,
-          );
-          db.prepare(
-            "UPDATE shared_products SET state='paused' WHERE product_id=?",
-          ).run(r.target_id);
-        } else
-          throw new HttpError(422, "Use account moderation for this target.");
-      }
-      db.prepare(
-        "UPDATE shared_reports SET status='resolved',resolution=? WHERE id=?",
-      ).run(d.note, r.id);
-      audit(uid(req), "resolve-report", r.id, d);
-      return { resolved: true };
-    });
-  }),
+  run(req => resolveAdminReport(uid(req), req.params.id, req.body)),
 );
 sharedRouter.get(
   "/admin/products",
