@@ -43,6 +43,7 @@ test('only paid, due, funded and undisputed lines release; a broken line cannot 
   walletChange('bad','held',10000,'other-held');
   order('unpaid',{status:'pending'});line('unpaid-line','unpaid');
   order('healthy');line('healthy-line','healthy',{affiliate:1250});
+  db.prepare("UPDATE shared_orders SET status='dispatched' WHERE id='healthy'").run();
   order('early');line('early-line','early',{fulfilled:new Date(Date.now()-2*3600000).toISOString()});
   order('disputed');line('disputed-line','disputed');issue('dispute','disputed-line');
   const batch=releaseEligible();

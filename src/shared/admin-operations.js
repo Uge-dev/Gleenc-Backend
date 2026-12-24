@@ -1,3 +1,4 @@
+import { disputePreparationEvidence } from './delivery-evidence.js';
 import { z } from 'zod';
 import { db, transaction } from '../db/database.js';
 import { HttpError } from '../lib/http-error.js';
@@ -102,16 +103,17 @@ const issueSelect=`SELECT i.id,i.line_id,i.kind,i.reason,i.evidence_json,i.statu
   JOIN users b ON b.id=o.buyer_id JOIN users s ON s.id=o.seller_id JOIN products p ON p.id=l.product_id LEFT JOIN shared_refunds r ON r.issue_id=i.id`;
 function issueEvidence(row) {
   const ids=parse(row.evidence_json,[]); if(!Array.isArray(ids)) return [];
-  return [...new Set(ids)].slice(0,10).flatMap(id=>{
+  const submitted=[...new Set(ids)].slice(0,10).flatMap(id=>{
     const f=db.prepare("SELECT id,name,mime_type,bytes FROM shared_media WHERE id=? AND owner_id IN (?,?) AND scan_status='clean' AND kind IN ('receipt','evidence','document')").get(id,row.buyer_id,row.seller_id);
     return f?[f]:[];
   });
+  return [...submitted,...disputePreparationEvidence(row.line_id,row.seller_id)];
 }
 function viewIssue(row) {const {evidence_json,...data}=row;return {...data,evidence:issueEvidence(row)};}
 export function getIssueEvidence(adminId, issueId, mediaId) {
   assertAdmin(adminId);const issue=db.prepare(issueSelect+' WHERE i.id=?').get(issueId);
   if(!issue || !issueEvidence(issue).some(e=>e.id===mediaId)) throw new HttpError(404,'Evidence not found for this case.');
-  const media=db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id IN (?,?) AND scan_status='clean' AND kind IN ('receipt','evidence','document')").get(mediaId,issue.buyer_id,issue.seller_id);
+  const media=db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id IN (?,?) AND scan_status='clean' AND kind IN ('receipt','evidence','document','delivery_photo','delivery_video')").get(mediaId,issue.buyer_id,issue.seller_id);
   if(!media) throw new HttpError(404,'Evidence not found.');
   audit(adminId,'view-dispute-evidence',issueId,{mediaId});return media;
 }

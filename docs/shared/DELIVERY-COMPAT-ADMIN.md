@@ -1,0 +1,20 @@
+# GleencIt delivery evidence and safe administrative provisioning
+
+## Deployment
+These changes are additive. Deploy the backend before issuing rebuilt APKs. Delivery evidence and social-share capabilities are opt-in via capabilities. Existing clients remain usable while DELIVERY_EVIDENCE_REQUIRED is unset; new clients request evidence when supported. After all beta sellers install the new app, set DELIVERY_EVIDENCE_REQUIRED=true. Previously completed packing stages are not retroactively altered.
+
+Sellers provide an unboxed photo at availability and boxed photo plus newly recorded packing video at packing. Capture in the app is camera-only (not a live stream or tamper-proof evidence). Evidence is private, scoped to the seller, fresh at attachment, and limited to the package/order participants and appropriate administrative dispute access. Keep the existing encrypted private media key and durable database configuration; never regenerate either when moving hosts.
+
+## Render admin provisioning
+No default administrator credential is embedded in the source. Set these in the Render Environment tab:
+- ADMIN_BOOTSTRAP_ENABLED=true
+- ADMIN_BOOTSTRAP_EMAIL: your unique administrator email, not a regular customer email
+- ADMIN_BOOTSTRAP_PASSWORD: a unique strong password (12+ characters, at most 72 UTF-8 bytes, letter and number)
+- For explicitly rotating an existing active verified admin password only: ADMIN_BOOTSTRAP_ROTATE_PASSWORD=true and ADMIN_BOOTSTRAP_REQUEST_ID=rotate-20261224-01 (new identifier for each requested rotation).
+
+Startup provisions an active verified admin and hashes the password, or refuses to change existing customers/disabled admins. A request is consumed in the database only on successful creation, matching already-configured credentials, or explicit rotation. A successful rotation revokes old sessions; replaying the same request does not reset the password on a redeploy. Logs report only a status, not credentials. Check [admin-bootstrap] created, already-configured, password-rotated, or already-applied. If existing-password-unchanged is reported, use the explicit rotation procedure instead. Refusals preserve normal API startup. After success remove the bootstrap password, enabled flag, rotate flag and request ID from Render's environment. Log in through /api/v2/admin/operations/page.
+
+## API hostname cutover
+Keep gleank.onrender.com working until replacements are verified. Installed standalone APKs contain the previous public API origin. Render assigns an onrender.com hostname to each service; verify that a new desired name is actually available and do not rename/delete the existing service before planning old-client compatibility. A custom hostname such as api.gleenc.com attached to the existing service is preferable on a free plan if the domain is available; retain the default hostname.
+
+If creating a parallel service, connect it to the very same GitHub branch, Neon beta database, auth secrets, private media encryption key, Cloudinary, mail, and test Paystack configuration. Copy service-specific origin configuration carefully. The original backend retains its existing callback origins; the new service's MOBILE_PAYMENT_RETURN_ORIGIN, ADMIN_OPERATIONS_ORIGIN and DELIVERY_RESPONSE_BASE_URL, if explicitly set, must use its verified HTTPS origin. Do not change the existing web FRONTEND_URL and its web callback. Initially set GLEENC_WORKERS_ENABLED=false on the second service. Ensure only one service runs background jobs (including settlement) for this database; coordinate the worker transfer if the new service becomes primary. Do not duplicate payment webhooks. Verify public capabilities and feeds using scripts/check-backend-origin.mjs in the mobile repository, then test logged-in media, checkout and payment return. Only after verification change EAS preview/production API URL and rebuild. Keep old hostname for older installations until their migration is complete. Free services consume shared quota and can experience cold starts.

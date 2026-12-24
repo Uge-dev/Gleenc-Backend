@@ -7,6 +7,7 @@ export function migrateShared() {
   migrateGoogleFlow();
   transaction(() =>
     db.exec(`
+    CREATE TABLE IF NOT EXISTS shared_admin_bootstrap_runs (email TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(email,request_id));
     CREATE TABLE IF NOT EXISTS shared_saved (user_id TEXT NOT NULL REFERENCES users(id),product_id TEXT NOT NULL REFERENCES products(id),created_at TEXT NOT NULL,PRIMARY KEY(user_id,product_id));
     CREATE TABLE IF NOT EXISTS shared_push_devices (token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),platform TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_push_jobs (id TEXT PRIMARY KEY,notification_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'queued',attempts INTEGER NOT NULL DEFAULT 0,available_at TEXT NOT NULL,created_at TEXT NOT NULL);
@@ -51,6 +52,7 @@ export function migrateShared() {
     CREATE INDEX IF NOT EXISTS shared_social_schedules_due_idx ON shared_social_schedules(publish_at);
     CREATE INDEX IF NOT EXISTS shared_social_posts_feed_idx ON shared_social_posts(active,created_at);
     CREATE TABLE IF NOT EXISTS shared_social_likes (post_id TEXT NOT NULL REFERENCES shared_social_posts(id), user_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY(post_id,user_id));
+    CREATE TABLE IF NOT EXISTS shared_social_shares (post_id TEXT NOT NULL REFERENCES shared_social_posts(id),user_id TEXT NOT NULL REFERENCES users(id),day TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(post_id,user_id,day));
     CREATE TABLE IF NOT EXISTS shared_social_saved (post_id TEXT NOT NULL REFERENCES shared_social_posts(id), user_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY(post_id,user_id));
     CREATE INDEX IF NOT EXISTS shared_social_saved_user_idx ON shared_social_saved(user_id,created_at);
     CREATE TABLE IF NOT EXISTS shared_social_views (post_id TEXT NOT NULL REFERENCES shared_social_posts(id), user_id TEXT NOT NULL REFERENCES users(id), day TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(post_id,user_id,day));
@@ -75,6 +77,8 @@ export function migrateShared() {
     CREATE TABLE IF NOT EXISTS shared_orders (id TEXT PRIMARY KEY, checkout_id TEXT NOT NULL REFERENCES shared_checkouts(id), buyer_id TEXT NOT NULL REFERENCES users(id), seller_id TEXT NOT NULL REFERENCES users(id), total_kobo BIGINT NOT NULL, delivery_kobo BIGINT NOT NULL, status TEXT NOT NULL, address_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(checkout_id,seller_id));
     CREATE TABLE IF NOT EXISTS shared_order_lines (id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES shared_orders(id), product_id TEXT NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL, snapshot_json TEXT NOT NULL, seller_kobo BIGINT NOT NULL, commission_kobo BIGINT NOT NULL, platform_kobo BIGINT NOT NULL, promoter_id TEXT REFERENCES users(id), refund_state TEXT NOT NULL DEFAULT '', eligible_at TEXT, fulfilled_at TEXT);
     CREATE TABLE IF NOT EXISTS shared_packages (id TEXT PRIMARY KEY, line_id TEXT NOT NULL REFERENCES shared_order_lines(id), unit_index INTEGER NOT NULL, code_hash TEXT NOT NULL, code_cipher TEXT NOT NULL, pin_hash TEXT, pin_cipher TEXT, delivery_claimed_at TEXT, status TEXT NOT NULL, data_json TEXT NOT NULL DEFAULT '{}', failures INTEGER NOT NULL DEFAULT 0, locked_until TEXT, confirmed_by TEXT REFERENCES users(id), confirmed_at TEXT, UNIQUE(line_id,unit_index));
+    CREATE TABLE IF NOT EXISTS shared_delivery_evidence (media_id TEXT PRIMARY KEY REFERENCES shared_media(id),package_id TEXT NOT NULL REFERENCES shared_packages(id),stage TEXT NOT NULL,evidence_type TEXT NOT NULL,submitted_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS shared_delivery_evidence_package_idx ON shared_delivery_evidence(package_id,submitted_at);
     CREATE TABLE IF NOT EXISTS shared_order_bundles (order_id TEXT PRIMARY KEY REFERENCES shared_orders(id), code_hash TEXT NOT NULL, code_cipher TEXT NOT NULL, created_at TEXT NOT NULL, confirmed_at TEXT, failures INTEGER NOT NULL DEFAULT 0, locked_until TEXT);
     CREATE TABLE IF NOT EXISTS shared_whatsapp_delivery_jobs (package_id TEXT PRIMARY KEY REFERENCES shared_packages(id),order_id TEXT NOT NULL REFERENCES shared_orders(id),status TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,provider_message_id TEXT,error_code TEXT);
     CREATE INDEX IF NOT EXISTS shared_whatsapp_delivery_pending ON shared_whatsapp_delivery_jobs(status,created_at);

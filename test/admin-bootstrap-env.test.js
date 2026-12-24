@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import bcrypt from 'bcryptjs';
+const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'gleenc-admin-bootstrap-'));
+Object.assign(process.env,{NODE_ENV:'test',DATABASE_PROVIDER:'sqlite',DATABASE_PATH:path.join(tmp,'db.sqlite'),JWT_SECRET:'test-admin-bootstrap-secret-12345678901234567890',PAYMENT_PROVIDER:'local',FRONTEND_URL:'http://localhost:5173'});
+await import('../src/app.js');
+const {db}=await import('../src/db/database.js');
+const {bootstrapAdminFromEnv}=await import('../src/services/admin-bootstrap.service.js');
+const email='test-admin@example.test';
+const original='OriginalTest-Secret-2026';
+const next='RotatedTest-Secret-2026';
+const config={ADMIN_BOOTSTRAP_ENABLED:'true',ADMIN_BOOTSTRAP_EMAIL:email,ADMIN_BOOTSTRAP_PASSWORD:original};
+const admin=()=>db.prepare('SELECT * FROM users WHERE email=?').get(email);
+test('environment bootstrap disabled by default and rejects weak config',()=>{
+  assert.equal(bootstrapAdminFromEnv({}), 'disabled');
+  assert.throws(()=>bootstrapAdminFromEnv({...config,ADMIN_BOOTSTRAP_PASSWORD:'short'}));
+  assert.equal(admin(),undefined);
+});
+test('creates a hashed, verified admin; repeated deployment is a no-op',()=>{
+  assert.equal(bootstrapAdminFromEnv(config),'created');
+  const row=admin();
+  assert.equal(row.role,'admin');
+  assert.equal(Number(row.email_verified),1);
+  assert.ok(bcrypt.compareSync(original,row.password_hash));
+  assert.notEqual(row.password_hash,original);
+  assert.equal(bootstrapAdminFromEnv(config),'already-applied');
+});
+test('existing admin password is only rotated by an explicit new request',()=>{
+  assert.equal(bootstrapAdminFromEnv({...config,ADMIN_BOOTSTRAP_REQUEST_ID:'check-only',ADMIN_BOOTSTRAP_PASSWORD:next}),'existing-password-unchanged');
+  assert.throws(()=>bootstrapAdminFromEnv({...config,ADMIN_BOOTSTRAP_ROTATE_PASSWORD:'true',ADMIN_BOOTSTRAP_PASSWORD:next}));
+  const id=admin().id;
+  const now=new Date().toISOString();
+  db.prepare('INSERT INTO shared_sessions(id,user_id,access_hash,refresh_hash,access_expires_at,expires_at,device_name,created_at) VALUES(?,?,?,?,?,?,?,?)').run('session',id,'a','b',now,now,'test',now);
+  const rotation={...config,ADMIN_BOOTSTRAP_ROTATE_PASSWORD:'true',ADMIN_BOOTSTRAP_REQUEST_ID:'rotate-1',ADMIN_BOOTSTRAP_PASSWORD:next};
+  assert.equal(bootstrapAdminFromEnv(rotation),'password-rotated');
+  assert.ok(bcrypt.compareSync(next,admin().password_hash));
+  assert.ok(db.prepare('SELECT revoked_at FROM shared_sessions WHERE id=?').get('session').revoked_at);
+  assert.equal(bootstrapAdminFromEnv(rotation),'already-applied');
+  assert.equal(bootstrapAdminFromEnv(config),'already-applied');
+  assert.ok(bcrypt.compareSync(next,admin().password_hash));
+});
+test('does not elevate an existing customer or revive a disabled administrator',()=>{
+  const now=new Date().toISOString();
+  db.prepare('INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?)').run('buyer','Buyer','buyer@example.test','not-a-password','buyer',now,now);
+  assert.throws(()=>bootstrapAdminFromEnv({...config,ADMIN_BOOTSTRAP_EMAIL:'buyer@example.test'}));
+  assert.equal(db.prepare('SELECT role FROM users WHERE id=?').get('buyer').role,'buyer');
+  db.prepare('UPDATE users SET is_active=0 WHERE id=?').run(admin().id);
+  assert.throws(()=>bootstrapAdminFromEnv({...config,ADMIN_BOOTSTRAP_REQUEST_ID:'disabled-test'}));
+  assert.equal(Number(admin().is_active),0);
+});

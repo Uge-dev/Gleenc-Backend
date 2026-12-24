@@ -1,3 +1,4 @@
+import { deliveryEvidenceRequired, deliveryEvidenceAccess } from '../../shared/delivery-evidence.js';
 import { resolveAdminReport } from "../../shared/admin-operations.js";
 import { mobilePaymentReturnAvailable } from "../../shared/mobile-payment-return.js";
 import { sharePreviewsAvailable } from "../share-preview.routes.js";
@@ -64,7 +65,7 @@ import { storeMedia } from "../../shared/media.js";
 import { cloudMediaUrl, PUBLIC_MEDIA_KINDS, withMediaFile } from "../../shared/media-file-storage.js";
 import {
   getStorySettings, saveStorySettings, listStories, getStory, createStory, likeStory,
-  replyToStory, reshareStory, syncContacts, createSocialPost, socialFeed, viewStory, storyViewers, repostSocialPost, editSocialComment, inviteCollaborator,
+  replyToStory, reshareStory, syncContacts, createSocialPost, socialFeed, viewStory, storyViewers, repostSocialPost, editSocialComment, inviteCollaborator, recordSocialShare,
   scheduledSocialPosts, cancelScheduledSocialPost, editScheduledSocialPost,
   likeSocialPost, saveSocialPost, savedSocialPosts, deleteSocialPost, getSocialPost, viewSocialPost,
   socialComments, addSocialComment, likeSocialComment,
@@ -263,6 +264,9 @@ sharedRouter.get(
     mobilePaymentReturnAvailable: mobilePaymentReturnAvailable(),
     walletTopupHistoryAvailable: true,
     paymentMode: env.paymentProvider === 'paystack' && !!env.paystackSecretKey ? env.paystackMode : 'unavailable',
+    deliveryEvidenceAvailable: true,
+    deliveryEvidenceRequired: deliveryEvidenceRequired(),
+    socialShareCountsAvailable: true,
     uploadsAvailable:
       env.nodeEnv === 'test' ||
       !!process.env.CLAMAV_HOST ||
@@ -503,6 +507,7 @@ sharedRouter.post('/social/posts',run(req => createSocialPost(uid(req), req.body
 sharedRouter.post('/social/collaboration-invites/:id',run(req => inviteCollaborator(uid(req), req.params.id)));
 sharedRouter.post('/social/posts/:id/repost',run(req => repostSocialPost(uid(req), req.params.id, req.body)));
 sharedRouter.post('/social/posts/:id/view',run(req => viewSocialPost(uid(req), req.params.id)));
+sharedRouter.post('/social/posts/:id/share',rateLimit({windowMs:60000,limit:30}),run(req=>recordSocialShare(uid(req),req.params.id)));
 sharedRouter.get('/social/posts/:id/comments',run(req => socialComments(uid(req), req.params.id, req.query)));
 sharedRouter.post('/social/posts/:id/comments',run(req => addSocialComment(uid(req), req.params.id, req.body)));
 sharedRouter.put('/social/posts/:id/comments/:commentId',run(req => editSocialComment(uid(req), req.params.id, req.params.commentId, req.body)));
@@ -720,6 +725,10 @@ sharedRouter.get("/media/:id/private", (req, res) => {
   if (!row || (row.kind === "digital" && row.owner_id !== uid(req)))
     throw new HttpError(404, "Private media unavailable.");
   let access = row.owner_id === uid(req);
+  if(['delivery_photo','delivery_video'].includes(row.kind)){
+    if(!access&&!deliveryEvidenceAccess(uid(req),row.id))throw new HttpError(404,'Private media unavailable.');
+    return sendAsset(res,row,false,true);
+  }
   if (!access)
     access = !!db
       .prepare(
@@ -803,9 +812,11 @@ sharedRouter.post(
           "chat_image",
           "chat_video",
           "evidence",
+          "delivery_photo",
+          "delivery_video",
         ])
         .parse(req.body.kind),
-      z.enum(['product','social','story','chat']).optional().default('product').parse(req.body.scope),
+      z.enum(['product','social','story','chat','delivery']).optional().default('product').parse(req.body.scope),
       req.body.scope === 'story' && req.body.kind === 'video' && req.body.startSeconds !== undefined && req.body.durationSeconds !== undefined
         ? { startSeconds: z.coerce.number().min(0).parse(req.body.startSeconds), durationSeconds: z.coerce.number().min(5).max(90).parse(req.body.durationSeconds) }
         : {},

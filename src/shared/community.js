@@ -203,7 +203,7 @@ function socialPostView(row, viewerId) {
   return { id: row.id, author: person(row.author_id, viewerId), caption: row.caption, hashtags: parse(row.hashtags_json, []), mentions: parse(row.mentions_json, []), collaborators, media, createdAt: row.created_at,
     repostedFromId: original?.id || null, originalAuthor: original ? person(original.author_id, viewerId) : null, quoteText: row.quote_text || '',
     saved: !!(viewerId && db.prepare('SELECT 1 FROM shared_social_saved WHERE post_id=? AND user_id=?').get(row.id, viewerId)),
-    counts: { likes: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_likes WHERE post_id=?").get(row.id).count), comments: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_comments WHERE post_id=? AND deleted_at IS NULL").get(row.id).count), views: Number(db.prepare("SELECT COUNT(DISTINCT user_id) AS count FROM shared_social_views WHERE post_id=?").get(row.id).count), reposts: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_posts WHERE reposted_from_id=? AND active=1").get(row.id).count), saves: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_saved WHERE post_id=?").get(row.id).count), liked: !!db.prepare("SELECT 1 FROM shared_social_likes WHERE post_id=? AND user_id=?").get(row.id, viewerId) } };
+    counts: { shares: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_shares WHERE post_id=?").get(row.id).count), likes: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_likes WHERE post_id=?").get(row.id).count), comments: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_comments WHERE post_id=? AND deleted_at IS NULL").get(row.id).count), views: Number(db.prepare("SELECT COUNT(DISTINCT user_id) AS count FROM shared_social_views WHERE post_id=?").get(row.id).count), reposts: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_posts WHERE reposted_from_id=? AND active=1").get(row.id).count), saves: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_saved WHERE post_id=?").get(row.id).count), liked: !!db.prepare("SELECT 1 FROM shared_social_likes WHERE post_id=? AND user_id=?").get(row.id, viewerId) } };
 }
 
 function activeSocialPost(viewerId, postId) {
@@ -216,6 +216,12 @@ function activeSocialPost(viewerId, postId) {
 
 export function getSocialPost(viewerId, postId) {
   return socialPostView(activeSocialPost(viewerId, postId), viewerId);
+}
+
+export function recordSocialShare(userId,postId){
+  activeSocialPost(userId,postId);
+  db.prepare("INSERT INTO shared_social_shares(post_id,user_id,day,created_at) VALUES(?,?,?,?) ON CONFLICT(post_id,user_id,day) DO NOTHING").run(postId,userId,now().slice(0,10),now());
+  return {shares:Number(db.prepare("SELECT COUNT(*) AS count FROM shared_social_shares WHERE post_id=?").get(postId).count)};
 }
 
 export function viewSocialPost(viewerId, postId) {

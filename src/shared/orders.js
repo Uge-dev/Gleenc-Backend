@@ -18,6 +18,7 @@ import { ownedMedia } from "./media.js";
 import { providerRequest } from "./payments.js";
 import { verifyProviderRefundRecord } from "./provider-refunds.js";
 import { createProductLabels, decryptLabel, hashDeliveryPin } from './package-labels.js';
+import { attachPreparationEvidence } from './delivery-evidence.js';
 import { payoutEligibleAt } from './escrow-policy.js';
 import { assertWalletBalanced, assertEscrowCredit, recordFinanceAttempt, financeRetryBefore, claimProviderRefund } from './finance.js';
 import { orderFollowupContact } from './delivery-contact.js';
@@ -197,6 +198,7 @@ export function prepareOrder(userId, orderId) {
 export function updateDeliveryProgress(userId, orderId, packageId, body) {
   const data = z.object({
     stage: z.enum(['available', 'unavailable', 'packed', 'arrived']),
+    preparationEvidence:z.object({unboxedPhotoId:z.string().max(140).optional(),boxedPhotoId:z.string().max(140).optional(),packingVideoId:z.string().max(140).optional()}).strict().optional(),
     destination: z.string().trim().max(500).optional(),
     pickupInstructions: z.string().trim().max(500).optional(),
     pickupDeadline: z.string().datetime({ offset: true }).optional(),
@@ -236,8 +238,9 @@ export function updateDeliveryProgress(userId, orderId, packageId, body) {
     } else if (data.destination || data.pickupInstructions || data.pickupDeadline || data.deliveryContact) {
       throw new HttpError(422, 'Arrival details can only be recorded at arrival.');
     }
-    const { stage, ...arrival } = data;
-    const updated = progressUpdate({ ...details, ...arrival }, stage);
+    const { stage, preparationEvidence, ...arrival } = data;
+    const proofs=attachPreparationEvidence(userId,pkg.id,stage,details.preparationEvidence||{},preparationEvidence||{});
+    const updated = progressUpdate({ ...details, ...arrival, preparationEvidence:stage==='unavailable'?{}:proofs }, stage);
     db.prepare("UPDATE shared_packages SET data_json=? WHERE id=?").run(json(updated), pkg.id);
     if (stage === 'available' || stage === 'packed')
       db.prepare("UPDATE shared_orders SET status='processing' WHERE id=? AND status='paid'").run(order.id);
@@ -522,7 +525,7 @@ function releaseLine(id) {
     if(!row)return false;
     lockUsers([row.seller_id,row.promoter_id,row.buyer_id]);
     row=db.prepare(select).get(id);
-    if(row.checkout_status!=='paid' || !['paid','completed'].includes(row.order_status) ||
+    if(row.checkout_status!=='paid' || !['paid','processing','dispatched','completed'].includes(row.order_status) ||
        !row.fulfilled_at || !row.eligible_at || row.refund_state || released(id) ||
        settlementHold(row.seller_id,row.promoter_id) || openDispute(id))return false;
     const cutoff=Math.max(Date.parse(row.eligible_at),Date.parse(payoutEligibleAt(parse(row.snapshot_json),row.fulfilled_at)));
@@ -551,7 +554,7 @@ function releaseOrderDelivery(id) {
     if(!order)return false;
     lockUsers([order.buyer_id,order.seller_id]);
     order=db.prepare(select).get(id);
-    if(order.checkout_status!=='paid'||!['paid','completed'].includes(order.status)||!Number(order.delivery_kobo)||settlementHold(order.seller_id))return false;
+    if(order.checkout_status!=='paid'||!['paid','processing','dispatched','completed'].includes(order.status)||!Number(order.delivery_kobo)||settlementHold(order.seller_id))return false;
     if(db.prepare("SELECT id FROM shared_ledger WHERE event_key IN (?,?)").get('delivery-release:'+id,'delivery-refund-held:'+id))return false;
     const items=lines(id);
     if(!items.length || !items.some(l=>l.refund_state!=='refunded') ||
@@ -567,7 +570,7 @@ export function releaseEligible() {
   const batch = {linesReleased:0,deliveryReleased:0,failed:0};
   const candidates=db.prepare(`SELECT l.id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id JOIN shared_checkouts c ON c.id=o.checkout_id
     LEFT JOIN shared_finance_attempts a ON a.kind='line' AND a.target_id=l.id
-    WHERE c.status='paid' AND o.status IN ('paid','completed') AND l.fulfilled_at IS NOT NULL AND l.eligible_at<=? AND l.refund_state=''
+    WHERE c.status='paid' AND o.status IN ('paid','processing','dispatched','completed') AND l.fulfilled_at IS NOT NULL AND l.eligible_at<=? AND l.refund_state=''
     AND NOT EXISTS(SELECT 1 FROM shared_issues i WHERE i.line_id=l.id AND i.status IN ('open','refund_pending'))
     AND NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key='release:'||l.id)
     AND NOT EXISTS(SELECT 1 FROM shared_wallet_holds h WHERE h.user_id IN (o.seller_id,COALESCE(l.promoter_id,o.seller_id)) AND h.reason<>'seller_refund_liability')
@@ -580,7 +583,7 @@ export function releaseEligible() {
   // refunded after the other items were released on an earlier worker pass.
   const deliveries=db.prepare(`SELECT o.id FROM shared_orders o JOIN shared_checkouts c ON c.id=o.checkout_id
     LEFT JOIN shared_finance_attempts a ON a.kind='delivery' AND a.target_id=o.id
-    WHERE c.status='paid' AND o.status IN ('paid','completed') AND o.delivery_kobo>0
+    WHERE c.status='paid' AND o.status IN ('paid','processing','dispatched','completed') AND o.delivery_kobo>0
     AND NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key IN ('delivery-release:'||o.id,'delivery-refund-held:'||o.id))
     AND EXISTS(SELECT 1 FROM shared_order_lines l WHERE l.order_id=o.id AND l.refund_state<>'refunded')
     AND NOT EXISTS(SELECT 1 FROM shared_order_lines l WHERE l.order_id=o.id AND (EXISTS(SELECT 1 FROM shared_issues i WHERE i.line_id=l.id AND i.status IN ('open','refund_pending')) OR (l.refund_state<>'refunded' AND (l.refund_state<>'' OR NOT EXISTS(SELECT 1 FROM shared_ledger x WHERE x.event_key='release:'||l.id)))))

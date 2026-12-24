@@ -114,7 +114,7 @@ function detect(buffer, kind) {
       extension: kind === "voice" ? "m4a" : "mp4",
       mime: kind === "voice" ? "audio/mp4" : "video/mp4",
     };
-  if (["video", "chat_video", "voice"].includes(kind) && buffer.length >= 4 && buffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])))
+  if (["video", "chat_video", "delivery_video", "voice"].includes(kind) && buffer.length >= 4 && buffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])))
     return { extension: "webm", mime: kind === "voice" ? "audio/webm" : "video/webm" };
   if (
     kind === "voice" &&
@@ -129,7 +129,8 @@ function detect(buffer, kind) {
 }
 export async function storeMedia(userId, file, kind, scope = "product", trim = {}) {
   if (!file?.buffer?.length) throw new HttpError(422, "Choose a file.");
-  if (!['product', 'social', 'story', 'chat'].includes(scope)) throw new HttpError(422, "Invalid upload purpose.");
+  if (!['product', 'social', 'story', 'chat', 'delivery'].includes(scope)) throw new HttpError(422, "Invalid upload purpose.");
+  if ((['delivery_photo','delivery_video'].includes(kind)) !== (scope==='delivery')) throw new HttpError(422,'Choose private delivery evidence as the upload purpose.');
   if ((kind === 'chat_video' || kind === 'chat_image') && scope !== 'chat') throw new HttpError(422, "Choose chat upload purpose.");
   if (file.buffer.length > 256 * 1024 * 1024) throw new HttpError(413, "The selected file is too large to process.");
   assertSafeFilename(file.originalname);
@@ -141,7 +142,7 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     const allowedKinds = [
       "image", "review", "avatar", "cover",
       "receipt", "chat_image", "evidence",
-      "video", "chat_video"
+      "video", "chat_video", "delivery_photo", "delivery_video"
     ];
 
     if (!allowedKinds.includes(kind)) {
@@ -159,7 +160,7 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     }
 
     const betaLimit =
-      ["video", "chat_video"].includes(kind)
+      ["video", "chat_video", "delivery_video"].includes(kind)
         ? 25 * 1024 * 1024
         : 8 * 1024 * 1024;
 
@@ -186,6 +187,7 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
       "receipt",
       "chat_image",
       "evidence",
+      "delivery_photo",
     ].includes(kind)
   ) {
     try {
@@ -208,11 +210,11 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     }
   } else {
     detected = detect(buffer, kind);
-    if (kind === "video" || kind === "chat_video") {
+    if (kind === "video" || kind === "chat_video" || kind === "delivery_video") {
       buffer = await compressVideoBuffer(buffer, detected.extension, {
         maxBytes: (scope === 'product' ? 20 : 10) * 1024 * 1024,
-        fastMobile: scope === 'story' || scope === 'social',
-        maxDuration: scope === 'product' || scope === 'chat' ? undefined : scope === 'story' ? 90 : 120,
+        fastMobile: scope === 'story' || scope === 'social' || scope==='delivery',
+        maxDuration: scope==='delivery' ? 25 : scope === 'product' || scope === 'chat' ? undefined : scope === 'story' ? 90 : 120,
         ...(scope === 'story' ? { trimStart: trim.startSeconds, trimDuration: trim.durationSeconds } : {}),
       });
       detected = { extension: "mp4", mime: "video/mp4" };
@@ -223,9 +225,9 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
       if (!betaMediaMode) await scan(buffer);
     }
   }
-  const finalMaximum = ['video','chat_video'].includes(kind) ? (scope === 'product' ? 20 : 10) * 1024 * 1024 : (scope === 'product' ? 4 : 3) * 1024 * 1024;
-  if ((['video','chat_video'].includes(kind) || ['image','review','avatar','cover','chat_image','evidence'].includes(kind)) && buffer.length > finalMaximum)
-    throw new HttpError(413, `The selected ${['video','chat_video'].includes(kind) ? 'video' : 'image'} could not be compressed to its size limit.`);
+  const finalMaximum = ['video','chat_video','delivery_video'].includes(kind) ? (scope === 'product' ? 20 : 10) * 1024 * 1024 : (scope === 'product' ? 4 : 3) * 1024 * 1024;
+  if ((['video','chat_video','delivery_video'].includes(kind) || ['image','review','avatar','cover','chat_image','evidence','delivery_photo'].includes(kind)) && buffer.length > finalMaximum)
+    throw new HttpError(413, `The selected ${['video','chat_video','delivery_video'].includes(kind) ? 'video' : 'image'} could not be compressed to its size limit.`);
   const mediaId = id("media");
   let publicUrl = "";
   const publicKind = ["image", "video", "avatar", "cover", "review"].includes(
