@@ -1,4 +1,5 @@
 import { accountEvent } from "../shared/account-events.js";
+import { assertRegistrationEmail } from "../lib/registration-email.js";
 import { requestEmailCode } from "./email-code.service.js";
 import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
@@ -241,6 +242,7 @@ function applyDevelopmentRiderDispatchDefaults(userId, now) {
 
 export async function registerUser(input, meta = {}, options = {}) {
   const email = String(input.email || "").trim().toLowerCase();
+  await assertRegistrationEmail(email, { checkDns: env.nodeEnv !== "test" });
   const country = String(input.country || "Nigeria").trim();
 
   if (!findAfricaCountry(country)) {

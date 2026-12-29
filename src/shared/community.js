@@ -170,8 +170,8 @@ export function reshareStory(userId, storyId, raw = {}) {
 }
 
 export function syncContacts(userId, raw) {
-  if (!db.prepare("SELECT 1 FROM users WHERE id=? AND phone_verified=1").get(userId)) throw new HttpError(403, "Verify your phone number before syncing contacts.");
   const input = z.object({ phones: z.array(z.string().trim().min(7).max(30)).max(5000) }).strict().parse(raw);
+  if (input.phones.length && !db.prepare("SELECT 1 FROM users WHERE id=? AND phone_verified=1").get(userId)) throw new HttpError(403, "Verify your phone number before syncing contacts.");
   const candidates = new Set();
   for (const phone of input.phones) {
     const digits = phone.replace(/\D/g, "");

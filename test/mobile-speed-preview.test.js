@@ -39,11 +39,26 @@ test('share preview escapes user text, selects actual public media, rejects miss
   const image='https://res.cloudinary.com/test-cloud/image/upload/v1/preview.jpg';
   db.prepare("INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run('preview-media',id,'image','image/jpeg','preview.jpg',100,'',image,'clean',now());
   const post=createSocialPost(id,{caption:'Preview photo',hashtags:[],mentions:[],collaborators:[],mediaIds:['preview-media']});
-  function call(postId) {
+  function call(postId, kind = "social") {
     const res={ status:200, body:'', set(){return this}, type(){return this}, send(body){this.body=body;return this}, sendStatus(code){this.status=code;return this} };
-    serveSharePreview({params:{kind:'social',id:postId},query:{}},res);
+    serveSharePreview({params:{kind,id:postId},query:{}},res);
     return res;
   }
+  process.env.SHARE_PUBLIC_ORIGIN='https://api.gleenc.com';
+  db.prepare("UPDATE users SET avatar_url=? WHERE id=?").run(image,id);
+  const profile=call(id,'profile');
+  assert.equal(profile.status,200);
+  assert.match(profile.body,/gleencexpo:\/\/store\?userId=share-preview-owner/);
+  assert.match(profile.body,/https:\/\/api.gleenc.com\/share\/profile\/share-preview-owner/);
+  assert.ok(profile.body.includes(image));
+  assert.ok(!profile.body.includes('preview@example.test'));
+  assert.equal(call('missing','profile').status,404);
+  db.prepare('UPDATE users SET email_verified=0 WHERE id=?').run(id);
+  assert.equal(call(id,'profile').status,404);
+  db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(id);
+  db.prepare('UPDATE users SET is_active=0 WHERE id=?').run(id);
+  assert.equal(call(id,'profile').status,404);
+  db.prepare('UPDATE users SET is_active=1 WHERE id=?').run(id);
   const response=call(post.id);
   assert.equal(response.status,200);
   assert.match(response.body,/og:image/);
