@@ -70,12 +70,14 @@ test('invalid verification forms return readable field errors instead of validat
 test('Tier 3 reuses approved identity and requires distinct additional evidence and review',async()=>{
  const pdf=Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF');
  const upload=await request(app).post('/api/v2/media').set('Authorization','Bearer '+users.seller.session.accessToken).field('kind','document').attach('file',pdf,'identity.pdf');assert.equal(upload.status,200);media.identity=upload.body.data.id;
- let result=await ok(call('seller','post','/me/verification',{tier:2,legalName:'Test Seller',documentType:'passport',documentIds:[media.identity],address:'5 Test Street'}));assert.equal(result.status,'under_review');assert.equal(result.tier,1);
+ let result=await ok(call('seller','post','/me/verification',{tier:2,legalName:'Test Seller',documentType:'national_id',documentIds:[media.identity],address:'5 Test Street'}));assert.equal(result.status,'under_review');assert.equal(result.tier,1);
  db.prepare("UPDATE users SET role='admin' WHERE id=?").run(users.admin.user.id);
+ db.prepare('INSERT INTO commerce_payout_recipients(user_id,recipient_code,account_name,bank_code,account_last4,updated_at) VALUES(?,?,?,?,?,?)').run(users.seller.user.id,'RCP_TEST','Test Seller','058','1234',new Date().toISOString());
  reviewVerification(users.admin.user.id,users.seller.user.id,{decision:'approve',payoutOwnershipConfirmed:true});
  result=await ok(call('seller','get','/me/verification'));assert.equal(result.tier,2);
  assert.equal((await call('seller','post','/me/verification',{tier:3,address:'5 Test Street',addressEvidenceIds:[],sourceOfGoods:'Local suppliers'})).status,422);
- result=await ok(call('seller','post','/me/verification',{tier:3,address:'5 Test Street',addressEvidenceIds:[media.identity],sourceOfGoods:'We buy directly from registered local manufacturers.',businessName:'Test Business'}));
+ const addressUpload=await request(app).post('/api/v2/media').set('Authorization','Bearer '+users.seller.session.accessToken).field('kind','document').attach('file',pdf,'address.pdf');assert.equal(addressUpload.status,200);
+ result=await ok(call('seller','post','/me/verification',{tier:3,address:'5 Test Street',addressEvidenceIds:[addressUpload.body.data.id],sourceOfGoods:'We buy directly from registered local manufacturers.',businessName:'Test Business'}));
  assert.equal(result.tier,2);assert.equal(result.requestedTier,3);assert.equal(result.status,'under_review');assert.equal(result.submission.legalName,'Test Seller');
  assert.equal((await call('seller','post','/admin/verifications/'+users.seller.user.id+'/review',{decision:'approve',payoutOwnershipConfirmed:true})).status,403);
  reviewVerification(users.admin.user.id,users.seller.user.id,{decision:'approve',payoutOwnershipConfirmed:true});

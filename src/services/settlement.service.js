@@ -5,6 +5,7 @@ import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
 import { HttpError } from "../lib/http-error.js";
 import { assertSettlementReady } from "./fulfillment.service.js";
+import { normalizedPayoutName } from "../shared/verification.js";
 const now = () => new Date().toISOString();
 async function paystack(route, body) {
   if (!env.paystackSecretKey || env.paymentProvider !== "paystack")
@@ -51,7 +52,6 @@ const payoutInput = z.object({
   accountNumber: z.string().regex(/^\d{10}$/),
   bankCode: z.string().regex(/^\d{2,12}$/),
 });
-const normalizedName = (value) => String(value || "").normalize("NFKD").replace(/[^\p{L}\p{N} ]/gu, " ").trim().toLowerCase().split(/\s+/).filter(Boolean).sort().join(" ");
 function assertVerifiedPayoutName(userId, accountName) {
   const record = db.prepare("SELECT approved_tier,requested_tier,status,data_json FROM shared_verification WHERE user_id=?").get(userId);
   let identity;
@@ -59,7 +59,7 @@ function assertVerifiedPayoutName(userId, accountName) {
   const identitySubmitted = Number(record?.requested_tier || 0) >= 2 && record?.status === 'under_review';
   if (!identity.legalName || (Number(record?.approved_tier || 0) < 2 && !identitySubmitted))
     throw new HttpError(403, "Submit identity verification before linking a payout account.");
-  if (normalizedName(identity.legalName) !== normalizedName(accountName))
+  if (normalizedPayoutName(identity.legalName) !== normalizedPayoutName(accountName))
     throw new HttpError(422, "The bank account name does not match your verified legal name. Contact support for a business or different-name account.");
 }
 export async function resolveRecipient(userId, raw) {
@@ -113,6 +113,7 @@ export async function saveRecipient(auth, body) {
         401,
         "Account credentials changed. Confirm the bank details again.",
       );
+    assertVerifiedPayoutName(auth.user_id, account.account_name);
     db.prepare(
       `INSERT INTO commerce_payout_recipients(user_id,recipient_code,account_name,bank_code,account_last4,updated_at) VALUES(?,?,?,?,?,?)
  ON CONFLICT(user_id) DO UPDATE SET recipient_code=excluded.recipient_code,account_name=excluded.account_name,bank_code=excluded.bank_code,account_last4=excluded.account_last4,updated_at=excluded.updated_at`,

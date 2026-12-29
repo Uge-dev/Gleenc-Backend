@@ -7,6 +7,7 @@ import { MAX_MARKUP_BPS } from "../../shared/commission-policy.js";
 import { requestEmailCode, verifyEmailCode } from "../../services/email-code.service.js";
 import { googleConfigured,startGoogle,googleCallback,finishGoogle } from '../../shared/google-flow.js';
 import { legalDocument } from '../../shared/legal.js';
+import { getVerificationEvidence } from '../../shared/admin-verification.js';
 import { verification, tierPolicy, submitVerification, reviewVerification, requestPhone, confirmPhone } from '../../shared/verification.js';
 import { publishedRate, publishRate } from '../../shared/fx.js';
 import { deliveryResponseOrigin, listDeliveryFollowups, prepareDeliveryMessage, recordReceiptByCall, deliveryResponseView, requestDeliveryResponseCode, submitDeliveryResponse } from '../../shared/delivery-followups.js';
@@ -1259,12 +1260,7 @@ sharedRouter.put('/admin/fx/rate',run(req => publishRate(uid(req),req.body)));
 sharedRouter.get('/admin/verifications',run(req => db.prepare("SELECT user_id,approved_tier,requested_tier,status,updated_at FROM shared_verification WHERE status='under_review' ORDER BY updated_at LIMIT ? OFFSET ?").all(page(req.query).limit,page(req.query).offset)));
 sharedRouter.get('/admin/verifications/:id',run(req => verification(req.params.id)));
 sharedRouter.post('/admin/verifications/:id/review',run(req => reviewVerification(uid(req),req.params.id,req.body)));
-sharedRouter.get('/admin/verifications/:id/media/:mediaId',run((req,res) => {
- const submission=verification(req.params.id).submission;
- if(![...(submission.documentIds||[]),...(submission.addressEvidenceIds||[])].includes(req.params.mediaId)) throw new HttpError(404,'Evidence not found.');
- const row=db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id=? AND scan_status='clean'").get(req.params.mediaId,req.params.id);
- if(!row)throw new HttpError(404,'Evidence not found.'); return sendAsset(res,row,true);
-}));
+sharedRouter.get('/admin/verifications/:id/media/:mediaId',run((req,res) => sendAsset(res,getVerificationEvidence(uid(req),req.params.id,req.params.mediaId),true)));
 sharedRouter.get(
   "/admin/deletions",
   run(() => deletionCandidates()),

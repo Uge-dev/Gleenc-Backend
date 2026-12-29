@@ -56,12 +56,13 @@ test('scanned owner media, tier-one publication limits and variant bounds are en
 test('verification evidence is owner-scoped and admin review cannot be self-approved',async()=>{
  const pdf=Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF');
  const upload=await request(app).post('/api/v2/media').set('Authorization','Bearer '+sessions.seller.accessToken).field('kind','document').attach('file',pdf,'identity.pdf');assert.equal(upload.status,200);data.evidence=upload.body.data.id;
- const body={tier:2,legalName:'Test seller',documentType:'passport',documentIds:[data.evidence],address:'5 Test Road'};
+ const body={tier:2,legalName:'Test seller',documentType:'national_id',documentIds:[data.evidence],address:'5 Test Road'};
  const status=await ok(call('seller','post','/me/verification',body));assert.equal(status.status,'under_review');assert.equal(status.tier,1);
  assert.equal((await call('buyer','get','/media/'+data.evidence+'/private')).status,404);
  assert.equal((await call('seller','post','/admin/verifications/'+identities.seller+'/review',{decision:'approve',payoutOwnershipConfirmed:true})).status,403);
  db.prepare("UPDATE users SET role='admin' WHERE id=?").run(identities.admin);const adminSession=createSession(identities.admin);const cookie=adminSessionCookieName+'='+adminSession.token;
  const missing=await request(app).post('/api/v2/admin/verifications/'+identities.seller+'/review').set('Cookie',cookie).set('Origin','http://localhost:5173').send({decision:'approve'});assert.equal(missing.status,422);
+ db.prepare('INSERT INTO commerce_payout_recipients(user_id,recipient_code,account_name,bank_code,account_last4,updated_at) VALUES(?,?,?,?,?,?)').run(identities.seller,'RCP_TEST','Test seller','058','1234',new Date().toISOString());
  const approved=await request(app).post('/api/v2/admin/verifications/'+identities.seller+'/review').set('Cookie',cookie).set('Origin','http://localhost:5173').send({decision:'approve',payoutOwnershipConfirmed:true});assert.equal(approved.status,200,JSON.stringify(approved.body));assert.equal(approved.body.data.tier,2);
 });
 test('follow, likes, saved products, comments and grouped menu quantities retain server truth',async()=>{
