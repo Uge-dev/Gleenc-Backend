@@ -247,6 +247,9 @@ export function verifyEmailToken(token, meta = {}) {
   }
 
   transaction(() => {
+    db.prepare("UPDATE users SET updated_at=updated_at WHERE id=?").run(row.user_id);
+    const current = db.prepare("SELECT t.id FROM email_verification_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.used_at IS NULL AND t.expires_at>? AND u.is_active=1").get(hashToken(token),new Date().toISOString());
+    if (!current || current.id!==row.id) throw new HttpError(400,"This email verification link is invalid or has expired.");
     db.prepare(
       "UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?",
     ).run(now, now, row.user_id);

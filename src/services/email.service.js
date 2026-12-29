@@ -377,3 +377,14 @@ This link expires soon. If you did not request a password reset, ignore this ema
 
   return { sent: true };
 }
+
+export async function sendAccountDeletionLink({ to, url }) {
+  assertEmailConfigured();
+  const result = await sendTransactionalEmail({
+    to,
+    subject: "Confirm your GleencIt account deletion request",
+    text: "You requested account deletion. Open this link within 15 minutes and confirm your password. Opening the link alone does not delete anything. If you did not request this, ignore this email. Never share the link.\n\n" + url,
+    html: '<p>You requested GleencIt account deletion. The link expires in 15 minutes. You must confirm your password; opening the link alone changes nothing.</p><p><a href="' + escapeHtml(url) + '">Review account deletion</a></p><p>If you did not request this, ignore this email. Never share this link.</p>',
+  });
+  if (!result?.sent) throw new HttpError(502, "Email delivery is unavailable.");
+}

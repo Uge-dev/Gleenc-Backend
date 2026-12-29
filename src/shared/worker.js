@@ -13,6 +13,7 @@ import { sendWhatsAppDeliveryJobs } from "./whatsapp-delivery.js";
 import { cleanupExpiredStories, publishDueSocialPosts } from "./community.js";
 export async function runSharedJobs() {
   expireGoogleFlows();
+  db.prepare("DELETE FROM shared_deletion_challenges WHERE expires_at<=? AND window_at<=?").run(now(),new Date(Date.now()-3600_000).toISOString());
   await cleanupExpiredStories();
   syncLegacyPosts();
   releaseEligible();

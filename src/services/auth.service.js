@@ -589,7 +589,11 @@ export async function resetPassword(input, meta = {}) {
   const now = new Date().toISOString();
 
   transaction(() => {
-    const reset = findPasswordResetByTokenHash(hashResetToken(input.token));
+    let reset = findPasswordResetByTokenHash(hashResetToken(input.token));
+    if (reset) {
+      db.prepare("UPDATE users SET updated_at=updated_at WHERE id=?").run(reset.user_id);
+      reset = findPasswordResetByTokenHash(hashResetToken(input.token));
+    }
 
     if (!reset || reset.used_at || new Date(reset.expires_at).getTime() <= Date.now()) {
       throw new HttpError(400, "This password reset link is invalid or has expired.");
@@ -598,8 +602,8 @@ export async function resetPassword(input, meta = {}) {
     assertPasswordResetAttemptAllowed(reset);
 
     const user = findUserById(reset.user_id);
-    if (!user) {
-      throw new HttpError(404, "Account was not found.");
+    if (!user || !user.is_active) {
+      throw new HttpError(400, "This password reset link is invalid or has expired.");
     }
 
     if (input.role && user.role !== input.role) {

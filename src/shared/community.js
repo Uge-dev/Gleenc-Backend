@@ -3,7 +3,7 @@ import { storyReplyPreview } from "./story-preview.js";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
 import { HttpError } from "../lib/http-error.js";
-import { id, now, json, parse, page, assertUser, assertUnblocked, assertTerms, notify } from "./core.js";
+import { id, now, json, parse, page, assertUser, assertUnblocked, assertTerms, notify, lockUsers } from "./core.js";
 import { ownedMedia } from "./media.js";
 import { person } from "./social.js";
 import { directConversation, sendChat } from "./chat.js";
@@ -342,6 +342,8 @@ export function cancelScheduledSocialPost(userId, postId) {
 export function publishDueSocialPosts() {
   const due = db.prepare("SELECT s.post_id,p.author_id,p.mentions_json,p.collaborators_json FROM shared_social_schedules s JOIN shared_social_posts p ON p.id=s.post_id WHERE s.publish_at<=? ORDER BY s.publish_at LIMIT 100").all(now());
   for (const row of due) try { transaction(() => {
+    lockUsers([row.author_id]);
+    if (!db.prepare("SELECT 1 FROM users WHERE id=? AND is_active=1").get(row.author_id) || !db.prepare("SELECT 1 FROM shared_social_schedules WHERE post_id=? AND publish_at<=?").get(row.post_id,now())) return;
     const changed = db.prepare("UPDATE shared_social_posts SET active=1 WHERE id=? AND active=0").run(row.post_id).changes;
     db.prepare("DELETE FROM shared_social_schedules WHERE post_id=?").run(row.post_id);
     if (!changed) return;

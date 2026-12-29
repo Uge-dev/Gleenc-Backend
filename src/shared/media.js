@@ -1,3 +1,4 @@
+import { mediaAdmissionPolicy } from "./media-admission.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
@@ -134,9 +135,9 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
   if ((kind === 'chat_video' || kind === 'chat_image') && scope !== 'chat') throw new HttpError(422, "Choose chat upload purpose.");
   if (file.buffer.length > 256 * 1024 * 1024) throw new HttpError(413, "The selected file is too large to process.");
   assertSafeFilename(file.originalname);
-  const betaMediaMode =
-    process.env.MEDIA_SECURITY_MODE === "beta" &&
-    !process.env.CLAMAV_HOST;
+  const admission = mediaAdmissionPolicy(env);
+  if (admission.blockedInLive) throw new HttpError(503, "Antivirus scanning must be configured for live payments.");
+  const betaMediaMode = admission.limitedBeta;
 
   if (betaMediaMode) {
     const allowedKinds = [

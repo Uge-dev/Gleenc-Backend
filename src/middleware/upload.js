@@ -268,6 +268,13 @@ class GleencImageStorage {
   }
 }
 
+// This legacy storage engine produces publicly addressable URLs. Only explicitly
+// public image fields may enter it outside isolated tests.
+const publicLegacyFields = new Set(["avatar","logo","cover","images","image"]);
+export function legacyPublicUploadAllowed(field) {
+  return publicLegacyFields.has(field);
+}
+
 export const upload = multer({
   storage: new GleencImageStorage(),
   limits: {
@@ -275,6 +282,10 @@ export const upload = multer({
     files: 15,
   },
   fileFilter: (_req, file, callback) => {
+    if (env.nodeEnv !== "test" && !legacyPublicUploadAllowed(file.fieldname)) {
+      callback(new HttpError(403, "Private attachments must use the protected GleencIt mobile upload service."));
+      return;
+    }
     const allowedTypes = isDocumentUpload(file) ? allowedDocumentTypes : allowedImageTypes;
 
     if (!allowedTypes.has(file.mimetype)) {

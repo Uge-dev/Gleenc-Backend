@@ -12,9 +12,10 @@ import { HttpError } from '../lib/http-error.js';
 import { requireAdminRole, requireEmailVerified } from '../middleware/auth.js';
 import { deleteSession, adminSessionCookieName, sessionCookieOptions } from '../lib/session.js';
 import { assertOperationsOrigin, operationsQueue, resolveAdminReport, reviewPendingListing, decideDispute, getIssueEvidence, getOperationsMedia } from '../shared/admin-operations.js';
-import { operationsLoginPage, operationsDashboard, operationsError } from '../shared/admin-operations-pages.js';
+import { operationsLoginPage, operationsDashboard, operationsError, deletionQueuePage } from '../shared/admin-operations-pages.js';
 import { verificationQueue, verificationCase, getVerificationEvidence } from '../shared/admin-verification.js';
 import { verificationQueuePage, verificationCasePage } from '../shared/admin-verification-pages.js';
+import { deletionCandidates, finalizeDeletion } from '../shared/account.js';
 import { reviewVerification } from '../shared/verification.js';
 import { withMediaFile } from '../shared/media-file-storage.js';
 export const adminOperationsRouter = Router();
@@ -31,6 +32,14 @@ adminOperationsRouter.get('/page',(req,res)=>{try{return operationsDashboard(res
 adminOperationsRouter.get('/queue',(req,res)=>res.json({success:true,data:operationsQueue(actor(req),req.query)}));
 adminOperationsRouter.get('/finance',(req,res)=>{try{return financeDashboard(res,financeOverview(actor(req)),req.auth);}catch(e){return operationsError(res,e,req.auth);}});
 adminOperationsRouter.get('/finance/overview',(req,res)=>res.json({success:true,data:financeOverview(actor(req))}));
+adminOperationsRouter.get('/deletions',(req,res)=>{try{return deletionQueuePage(res,deletionCandidates(),req.auth);}catch(e){return operationsError(res,e,req.auth);}});
+adminOperationsRouter.post('/deletions/:id/cleanup',(req,res)=>{
+  try {
+    z.object({confirmed:z.literal('yes')}).strict().parse(req.body);
+    finalizeDeletion(actor(req),req.params.id);
+    return res.redirect(303,base+'/deletions');
+  } catch(e) { return operationsError(res,e,req.auth); }
+});
 adminOperationsRouter.get('/verifications',(req,res)=>{
   try{return verificationQueuePage(res,verificationQueue(actor(req),{...req.query,limit:20}),req.auth);}
   catch(e){return operationsError(res,e,req.auth);}

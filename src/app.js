@@ -1,4 +1,6 @@
 import express from "express";
+import { accountDeletionRouter } from "./routes/account-deletion.routes.js";
+import { deletionOrigin } from "./shared/account-deletion-challenge.js";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
@@ -65,7 +67,7 @@ function normalizeCorsOrigin(value) {
 }
 
 const allowedCorsOrigins = new Set(
-  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin()]
+  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin(), deletionOrigin()]
     .filter(Boolean)
     .map(normalizeCorsOrigin)
     .filter(Boolean),
@@ -142,6 +144,7 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+app.use("/account-deletion", accountDeletionRouter);
 app.use("/share", sharePreviewRouter);
 app.use("/payment/mobile-return", mobilePaymentReturnRouter);
 app.use("/api/v2/admin/operations", adminOperationsRouter);

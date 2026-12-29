@@ -102,6 +102,11 @@ export function migrateShared() {
     CREATE INDEX IF NOT EXISTS shared_message_album_group ON shared_message_album_items(album_id,position);
     CREATE TABLE IF NOT EXISTS shared_message_reactions (message_id TEXT NOT NULL REFERENCES messages(id), user_id TEXT NOT NULL REFERENCES users(id), emoji TEXT NOT NULL, PRIMARY KEY(message_id,user_id));
     CREATE TABLE IF NOT EXISTS shared_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, target_id TEXT NOT NULL, actors_json TEXT NOT NULL, data_json TEXT NOT NULL, read_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(user_id,kind,target_id));
+    CREATE TABLE IF NOT EXISTS shared_deletion_challenges (
+      user_id TEXT PRIMARY KEY REFERENCES users(id), email TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL, requested_at TEXT NOT NULL, window_at TEXT NOT NULL, send_count INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS shared_deletion_requests (user_id TEXT PRIMARY KEY REFERENCES users(id), status TEXT NOT NULL, requested_at TEXT NOT NULL, execute_after TEXT NOT NULL, completed_at TEXT);
     CREATE INDEX IF NOT EXISTS shared_sessions_user_idx ON shared_sessions(user_id,expires_at);
     CREATE INDEX IF NOT EXISTS shared_products_schedule_idx ON shared_products(state,publish_at);

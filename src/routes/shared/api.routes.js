@@ -1,3 +1,5 @@
+import { mediaAdmissionPolicy } from "../../shared/media-admission.js";
+import { deletionOrigin } from "../../shared/account-deletion-challenge.js";
 import { deliveryEvidenceRequired, deliveryEvidenceAccess } from '../../shared/delivery-evidence.js';
 import { resolveAdminReport } from "../../shared/admin-operations.js";
 import { mobilePaymentReturnAvailable } from "../../shared/mobile-payment-return.js";
@@ -258,6 +260,7 @@ sharedRouter.get(
     maxResharePercent: MAX_MARKUP_BPS / 100,
     maxOfferDiscountPercent: 20,
     digitalNativeBilling: false,
+    accountDeletionUrl: deletionOrigin() ? deletionOrigin() + "/account-deletion" : null,
     appleSignInAvailable: !!(process.env.APPLE_CLIENT_IDS||'').trim(),
     paymentsAvailable: env.paymentProvider==='paystack' && !!env.paystackSecretKey,
     betaWalletFundingAvailable: betaWalletFundingAvailable(env),
@@ -268,10 +271,11 @@ sharedRouter.get(
     deliveryEvidenceAvailable: true,
     deliveryEvidenceRequired: deliveryEvidenceRequired(),
     socialShareCountsAvailable: true,
-    uploadsAvailable:
+    uploadSecurityMode: mediaAdmissionPolicy(env).securityMode,
+    uploadsAvailable: !mediaAdmissionPolicy(env).blockedInLive && (
       env.nodeEnv === 'test' ||
       !!process.env.CLAMAV_HOST ||
-      process.env.MEDIA_SECURITY_MODE === 'beta',
+      process.env.MEDIA_SECURITY_MODE === 'beta'),
     emailAvailable: !env.autoVerifyAuth && !!(env.brevoApiKey || (env.smtpHost && env.smtpUser && env.smtpPass)) && !!(env.emailFrom || env.smtpFromEmail),
     googleSignInAvailable: googleConfigured(),
     autoVerifyAuth: !env.isProduction && env.autoVerifyAuth,
@@ -769,7 +773,9 @@ sharedRouter.put(
 );
 let activeUploads = 0;
 function uploadSlot(req, res, next) {
-  if (activeUploads >= 3) {
+  const admission = mediaAdmissionPolicy(env);
+  if (admission.blockedInLive) throw new HttpError(503, "Antivirus scanning must be configured for live payments.");
+  if (activeUploads >= admission.concurrency) {
     res.set("Retry-After", "5");
     throw new HttpError(429, "Uploads are busy. Try again shortly.");
   }
@@ -787,7 +793,7 @@ function uploadSlot(req, res, next) {
 }
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 256 * 1024 * 1024, files: 1, fields: 4, parts: 6 },
+  limits: { fileSize: mediaAdmissionPolicy(env).maxBytes, files: 1, fields: 4, parts: 6 },
 });
 sharedRouter.post(
   "/media",

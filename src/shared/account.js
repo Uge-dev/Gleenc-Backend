@@ -189,7 +189,7 @@ export function blockAccount(userId, targetId, blocked) {
     return { blocked };
   });
 }
-export async function requestDeletion(userId, body) {
+export async function requestDeletion(userId, body, { challengeHash } = {}) {
   const d = z
       .object({
         password: z.string().max(72).optional(),
@@ -198,6 +198,7 @@ export async function requestDeletion(userId, body) {
       .strict()
       .parse(body),
     u = assertUser(userId);
+  if (!["buyer","seller"].includes(u.role)) throw new HttpError(403, "Use the appropriate account support channel.");
   if (!d.password || !(await bcrypt.compare(d.password, u.password_hash)))
     throw new HttpError(
       401,
@@ -205,6 +206,11 @@ export async function requestDeletion(userId, body) {
     );
   return transaction(() => {
     lockUsers([userId]);
+    const current = assertUser(userId);
+    if (current.password_hash !== u.password_hash || !["buyer","seller"].includes(current.role))
+      throw new HttpError(401,"Your account credentials changed. Please confirm again.");
+    if (challengeHash && !db.prepare("SELECT 1 FROM shared_deletion_challenges WHERE user_id=? AND token_hash=? AND email=? AND expires_at>? AND attempts<=5").get(userId,challengeHash,current.email,now()))
+      throw new HttpError(400,"This deletion link is invalid or expired. Request a new link.");
     assertDeletionReady(userId);
     const executeAfter = new Date(Date.now() + 30 * 86400000).toISOString();
     db.prepare(
@@ -220,6 +226,13 @@ export async function requestDeletion(userId, body) {
     db.prepare("UPDATE stores SET status='paused' WHERE owner_id=?").run(
       userId,
     );
+    db.prepare("DELETE FROM shared_social_schedules WHERE post_id IN (SELECT id FROM shared_social_posts WHERE author_id=?)").run(userId);
+    db.prepare("UPDATE shared_social_posts SET active=0 WHERE author_id=?").run(userId);
+    db.prepare("UPDATE shared_stories SET active=0 WHERE owner_id=? OR media_id IN (SELECT id FROM shared_media WHERE owner_id=?)").run(userId,userId);
+    db.prepare("DELETE FROM shared_deletion_challenges WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM email_verification_codes WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM email_verification_tokens WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM password_reset_tokens WHERE user_id=?").run(userId);
     deleteSessionsForUser(userId);
     audit(userId, "request-deletion", userId);
     return { status: "pending", executeAfter };
@@ -229,7 +242,7 @@ export async function requestDeletion(userId, body) {
 export function deletionCandidates() {
   return db
     .prepare(
-      "SELECT * FROM shared_deletion_requests WHERE status='pending' AND execute_after<=? LIMIT 100",
+      "SELECT * FROM shared_deletion_requests WHERE status IN ('pending','retention_review') AND execute_after<=? ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END,execute_after,user_id LIMIT 100",
     )
     .all(now());
 }
@@ -248,41 +261,8 @@ export function finalizeDeletion(adminId, userId) {
         "SELECT * FROM shared_deletion_requests WHERE user_id=? AND status='pending' AND execute_after<=?",
       )
       .get(userId, now());
-    if (!request)
+    if (!request || !db.prepare("SELECT 1 FROM users WHERE id=? AND is_active=0 AND role IN ('buyer','seller')").get(userId))
       throw new HttpError(409, "This deletion is not ready for finalization.");
-    const wallet = db
-      .prepare(
-        "SELECT available_kobo,held_kobo FROM shared_wallet_accounts WHERE user_id=?",
-      )
-      .get(userId);
-    if (
-      Number(wallet?.available_kobo) ||
-      Number(wallet?.held_kobo) ||
-      db
-        .prepare(
-          "SELECT id FROM shared_transfers WHERE user_id=? AND status='pending'",
-        )
-        .get(userId) ||
-      db
-        .prepare(
-          "SELECT id FROM shared_checkouts WHERE buyer_id=? AND status IN ('ready','initializing','pending','refund_required')",
-        )
-        .get(userId) ||
-      db
-        .prepare(
-          "SELECT id FROM shared_orders WHERE (buyer_id=? OR seller_id=?) AND status NOT IN ('completed','refunded')",
-        )
-        .get(userId, userId) ||
-      db
-        .prepare(
-          "SELECT id FROM orders WHERE buyer_id=? AND payment_status='paid' AND status NOT IN ('delivered','completed','cancelled')",
-        )
-        .get(userId)
-    )
-      throw new HttpError(
-        409,
-        "Settle financial balances and outstanding orders before deleting personal data.",
-      );
     db.prepare(
       "UPDATE users SET name='Deleted account',email=?,phone='',country='',state='',city='',address='',campus='',avatar_url=NULL,password_hash='',is_active=0,updated_at=? WHERE id=?",
     ).run(userId + "@deleted.invalid", now(), userId);
@@ -303,14 +283,47 @@ export function finalizeDeletion(adminId, userId) {
     db.prepare(
       "UPDATE stores SET name='Deleted store',description='',phone='',pickup_location='',status='paused' WHERE owner_id=?",
     ).run(userId);
+    // Remove non-financial, account-scoped data. Keep referential tombstones for
+    // threaded comments and records that may be required for dispute resolution.
+    for (const table of [
+      "shared_saved","shared_presence","shared_story_settings","shared_story_privacy",
+      "shared_story_likes","shared_story_views","shared_social_likes","shared_social_shares",
+      "shared_social_saved","shared_social_views","shared_social_comment_likes","shared_post_events",
+      "shared_review_helpful","shared_chat_settings","shared_message_hidden","shared_message_reactions",
+      "shared_download_tokens","account_location_presence","product_likes","product_comment_likes","product_views",
+      "store_follows","notifications",
+    ]) db.prepare("DELETE FROM "+table+" WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM shared_contacts WHERE owner_id=? OR contact_id=?").run(userId,userId);
+    db.prepare("DELETE FROM shared_blocks WHERE user_id=? OR target_id=?").run(userId,userId);
+    db.prepare("DELETE FROM shared_push_jobs WHERE notification_id IN (SELECT id FROM shared_notifications WHERE user_id=?)").run(userId);
+    db.prepare("DELETE FROM shared_notifications WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM shared_refresh_history WHERE session_id IN (SELECT id FROM shared_sessions WHERE user_id=?)").run(userId);
+    db.prepare("DELETE FROM shared_sessions WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM sessions WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM password_reset_tokens WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM email_verification_tokens WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM shared_deletion_challenges WHERE user_id=?").run(userId);
+    db.prepare("DELETE FROM shared_social_schedules WHERE post_id IN (SELECT id FROM shared_social_posts WHERE author_id=?)").run(userId);
+    db.prepare("DELETE FROM shared_social_post_keys WHERE author_id=?").run(userId);
+    db.prepare("UPDATE shared_social_posts SET active=0,caption='',hashtags_json='[]',mentions_json='[]',collaborators_json='[]',media_ids_json='[]',quote_text='' WHERE author_id=?").run(userId);
+    db.prepare("UPDATE shared_posts SET active=0,caption='' WHERE author_id=?").run(userId);
+    db.prepare("UPDATE shared_social_comments SET body='',deleted_at=COALESCE(deleted_at,?) WHERE user_id=?").run(now(),userId);
+    db.prepare("UPDATE product_comments SET body='',is_deleted=1 WHERE user_id=?").run(userId);
+    db.prepare("UPDATE shared_reviews SET body='',photos_json='[]',deleted_at=COALESCE(deleted_at,?) WHERE user_id=?").run(now(),userId);
+    db.prepare("UPDATE shared_stories SET active=0,caption='',expires_at=? WHERE owner_id=? OR media_id IN (SELECT id FROM shared_media WHERE owner_id=?)").run(now(),userId,userId);
+    // Media and other parties' messages need an explicit retention review; do
+    // not delete files supporting paid orders or evidence blindly.
     // Records needed for completed orders remain pseudonymous. Private licensed assets are retained for existing purchasers.
     db.prepare(
-      "UPDATE shared_deletion_requests SET status='completed',completed_at=? WHERE user_id=?",
-    ).run(now(), userId);
-    audit(adminId, "finalize-deletion", userId);
+      "UPDATE shared_deletion_requests SET status='retention_review',completed_at=NULL WHERE user_id=?",
+    ).run(userId);
+    audit(adminId, "relational-deletion-cleanup", userId);
     return {
-      completed: true,
-      retained: "Financial and fulfilment records; purchased digital licences",
+      completed: false,
+      status: "retention_review",
+      relationalCleanupComplete: true,
+      retained: "Financial and fulfilment records; purchased digital licences; remaining media, messages and evidence pending retention review",
+      mediaReviewRequired: true,
     };
   });
 }
@@ -322,6 +335,11 @@ function assertDeletionReady(userId) {
   if (
     Number(wallet?.available_kobo) ||
     Number(wallet?.held_kobo) ||
+    db.prepare("SELECT 1 FROM shared_topups WHERE user_id=? AND status IN ('initializing','pending')").get(userId) ||
+    db.prepare("SELECT 1 FROM shared_seller_liabilities WHERE (seller_id=? OR promoter_id=?) AND status='open'").get(userId,userId) ||
+    db.prepare("SELECT 1 FROM shared_payment_recoveries r JOIN shared_checkouts c ON c.id=r.checkout_id WHERE c.buyer_id=? AND r.status IN ('queued','pending')").get(userId) ||
+    db.prepare("SELECT 1 FROM shared_issues i JOIN shared_order_lines l ON l.id=i.line_id JOIN shared_orders o ON o.id=l.order_id WHERE (o.buyer_id=? OR o.seller_id=?) AND i.status IN ('open','refund_pending')").get(userId,userId) ||
+
     db
       .prepare(
         "SELECT id FROM shared_checkouts WHERE buyer_id=? AND status IN ('ready','initializing','pending','refund_required')",
