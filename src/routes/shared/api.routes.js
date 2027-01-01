@@ -13,7 +13,7 @@ import { legalDocument } from '../../shared/legal.js';
 import { getVerificationEvidence } from '../../shared/admin-verification.js';
 import { verification, tierPolicy, submitVerification, reviewVerification, requestPhone, confirmPhone } from '../../shared/verification.js';
 import { publishedRate, publishRate } from '../../shared/fx.js';
-import { deliveryResponseOrigin, listDeliveryFollowups, prepareDeliveryMessage, recordReceiptByCall, deliveryResponseView, requestDeliveryResponseCode, submitDeliveryResponse } from '../../shared/delivery-followups.js';
+import { deliveryResponseOrigins, listDeliveryFollowups, prepareDeliveryMessage, recordReceiptByCall, deliveryResponseView, requestDeliveryResponseCode, submitDeliveryResponse } from '../../shared/delivery-followups.js';
 import { deliveryPage, receiptResponsePage, followupAdminPage, preparedAdminPage, deliveryPageError, deliveryAdminLoginPage } from '../../shared/delivery-pages.js';
 import { Router } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
@@ -209,7 +209,7 @@ sharedRouter.use((req, res, next) => {
     !req.mobileAuth
   ) {
     const origin = req.get("Origin");
-    const allowed = [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin()].filter(Boolean).map((s) =>
+    const allowed = [...(env.corsOrigins || [env.frontendUrl]), ...deliveryResponseOrigins()].filter(Boolean).map((s) =>
       s.replace(/\/+$/, ""),
     );
     if (!origin || !allowed.includes(origin.replace(/\/+$/, "")))
@@ -476,7 +476,7 @@ sharedRouter.get('/delivery-response', receiptLinkLimiter, (req,res) => {
   catch (e) { deliveryPageError(res, e, '/'); }
 });
 function requireDeliveryOrigin(req) {
-  if (!deliveryResponseOrigin() || req.get('Origin') !== deliveryResponseOrigin())
+  if (!deliveryResponseOrigins().includes(req.get('Origin')))
     throw new HttpError(403, 'Use the secure Gleenc confirmation page.');
 }
 sharedRouter.post('/delivery-response/code', receiptLinkLimiter, async (req,res) => {

@@ -44,13 +44,18 @@ test('share preview escapes user text, selects actual public media, rejects miss
     serveSharePreview({params:{kind,id:postId},query},res);
     return res;
   }
-  process.env.SHARE_PUBLIC_ORIGIN='https://api.gleenc.com';
+  process.env.SHARE_PUBLIC_ORIGIN='https://api.gleencit.com';
   db.prepare("UPDATE users SET avatar_url=? WHERE id=?").run(image,id);
   const profile=call(id,'profile');
   assert.equal(profile.status,200);
   assert.match(profile.body,/gleencexpo:\/\/store\?userId=share-preview-owner/);
-  assert.match(profile.body,/https:\/\/api.gleenc.com\/share\/profile\/share-preview-owner/);
+  assert.match(profile.body,/https:\/\/api.gleencit.com\/share\/profile\/share-preview-owner/);
   assert.ok(profile.body.includes(image));
+  db.prepare('UPDATE users SET avatar_url=? WHERE id=?').run('https://api.gleenc.com/api/v2/media/preview-media/public',id);
+  assert.ok(call(id,'profile').body.includes('https://api.gleencit.com/api/v2/media/preview-media/public'));
+  db.prepare('UPDATE users SET avatar_url=? WHERE id=?').run('https://api.gleencit.com.evil.test/api/v2/media/preview-media/public',id);
+  assert.ok(!call(id,'profile').body.includes('evil.test'));
+  db.prepare('UPDATE users SET avatar_url=? WHERE id=?').run(image,id);
   assert.ok(!profile.body.includes('preview@example.test'));
   assert.equal(call('missing','profile').status,404);
   db.prepare('UPDATE users SET email_verified=0 WHERE id=?').run(id);
@@ -76,7 +81,7 @@ test('share preview escapes user text, selects actual public media, rejects miss
   const product=call('share-product','product',{post:'share-product-post'});
   assert.equal(product.status,200);
   assert.ok(product.body.includes('gleencexpo://product?productId=share-product&amp;postId=share-product-post'));
-  assert.ok(product.body.includes('https://api.gleenc.com/share/product/share-product?post=share-product-post'));
+  assert.ok(product.body.includes('https://api.gleencit.com/share/product/share-product?post=share-product-post'));
   assert.ok(product.body.includes(image));
   assert.ok(!call('share-product','product',{post:'unknown'}).body.includes('postId=unknown'));
   db.prepare("UPDATE shared_posts SET active=0 WHERE id=?").run('share-product-post');

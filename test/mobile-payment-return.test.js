@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'gleenc-mobile-return-'));
-Object.assign(process.env,{NODE_ENV:'test',DATABASE_PROVIDER:'sqlite',DATABASE_PATH:path.join(tmp,'data.sqlite'),SHARED_PRIVATE_STORAGE_PATH:path.join(tmp,'private'),JWT_SECRET:'test-only-mobile-return-secret-12345678901234567890',PAYMENT_PROVIDER:'paystack',PAYSTACK_SECRET_KEY:'sk_test_mock_not_real',PAYSTACK_MODE:'test',FRONTEND_URL:'http://localhost:5173',RENDER_EXTERNAL_URL:'https://gleank.onrender.com',AUTO_VERIFY_AUTH:'true'});
+Object.assign(process.env,{NODE_ENV:'test',DATABASE_PROVIDER:'sqlite',DATABASE_PATH:path.join(tmp,'data.sqlite'),SHARED_PRIVATE_STORAGE_PATH:path.join(tmp,'private'),JWT_SECRET:'test-only-mobile-return-secret-12345678901234567890',PAYMENT_PROVIDER:'paystack',PAYSTACK_SECRET_KEY:'sk_test_mock_not_real',PAYSTACK_MODE:'test',FRONTEND_URL:'http://localhost:5173',RENDER_EXTERNAL_URL:'https://gleank.onrender.com',MOBILE_PAYMENT_RETURN_ORIGIN:'https://api.gleencit.com',AUTO_VERIFY_AUTH:'true'});
 await import('../src/app.js');
 const {db}=await import('../src/db/database.js');
 const {now}=await import('../src/shared/core.js');
@@ -35,8 +35,10 @@ test('mobile checkout actually initializes provider callback for each installed 
     for (const [target,scheme] of [['development','gleencit-dev'],['standalone','gleencexpo']]) {
       const id='checkout-'+target,ref=checkout(id);
       const payment=await initializeCheckout(owner,id,target); assert.equal(payment.mobileReturnTarget,target);
-      assert.match(requestBody.callback_url,/^https:\/\/api\.gleenc\.com\/payment\/mobile-return\//);
-      const bridge=callBridge(requestBody.callback_url,ref); assert.equal(bridge.status,200);assert.ok(bridge.html.includes(scheme+'://payment-return?kind=checkout&amp;id='+id));
+      assert.match(requestBody.callback_url,/^https:\/\/api\.gleencit\.com\/payment\/mobile-return\//);
+      const bridge=callBridge(requestBody.callback_url,ref);
+      // A pre-migration callback has the same authenticated token format on the old alias.
+      assert.equal(callBridge(requestBody.callback_url.replace('api.gleencit.com','api.gleenc.com'),ref).status,200); assert.equal(bridge.status,200);assert.ok(bridge.html.includes(scheme+'://payment-return?kind=checkout&amp;id='+id));
       assert.equal(bridge.headers['Cache-Control'],'no-store');
       assert.equal(callBridge(requestBody.callback_url,'WRONG-ref').status,404);
       assert.equal(callBridge(requestBody.callback_url,ref,{token:'0'.repeat(64)}).status,404);

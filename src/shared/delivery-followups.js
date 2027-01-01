@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { compatibleBrowserOrigins } from './public-mobile-origin.js';
 import { z } from 'zod';
 import { db, transaction } from '../db/database.js';
 import { HttpError } from '../lib/http-error.js';
@@ -21,6 +22,7 @@ export function deliveryResponseOrigin() {
   } catch {}
   return null;
 }
+export const deliveryResponseOrigins = () => compatibleBrowserOrigins(deliveryResponseOrigin());
 const packageRow = packageId => db.prepare(`SELECT p.id,p.status,p.data_json,p.delivery_claimed_at,p.line_id,l.snapshot_json,l.order_id,l.refund_state,l.product_id,o.buyer_id,o.seller_id,c.status AS payment_status
   FROM shared_packages p JOIN shared_order_lines l ON l.id=p.line_id JOIN shared_orders o ON o.id=l.order_id
   JOIN shared_checkouts c ON c.id=o.checkout_id WHERE p.id=?`).get(packageId);

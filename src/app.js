@@ -1,6 +1,6 @@
 import express from "express";
 import { accountDeletionRouter } from "./routes/account-deletion.routes.js";
-import { deletionOrigin } from "./shared/account-deletion-challenge.js";
+import { deletionOrigins } from "./shared/account-deletion-challenge.js";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
@@ -56,7 +56,7 @@ import { mobilePaymentReturnRouter } from "./routes/mobile-payment-return.routes
 import { sharePreviewRouter } from "./routes/share-preview.routes.js";
 import { appLinkAssociationRouter } from "./routes/app-link-association.routes.js";
 import { sharedRouter } from './routes/shared/api.routes.js';
-import { deliveryResponseOrigin } from './shared/delivery-followups.js';
+import { deliveryResponseOrigins } from './shared/delivery-followups.js';
 
 export const app = express();
 
@@ -72,7 +72,7 @@ function normalizeCorsOrigin(value) {
 }
 
 const allowedCorsOrigins = new Set(
-  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin(), deletionOrigin(), legacyStaffOrigin()]
+  [...(env.corsOrigins || [env.frontendUrl]), ...deliveryResponseOrigins(), operationsOrigin(), ...deletionOrigins(), legacyStaffOrigin()]
     .filter(Boolean)
     .map(normalizeCorsOrigin)
     .filter(Boolean),

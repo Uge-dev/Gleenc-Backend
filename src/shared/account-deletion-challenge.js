@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { compatibleBrowserOrigins } from './public-mobile-origin.js';
 import { db, transaction } from '../db/database.js';
 import { HttpError } from '../lib/http-error.js';
 import { lockUsers, now } from './core.js';
@@ -15,8 +16,9 @@ export function deletionOrigin() {
   } catch {}
   return null;
 }
+export const deletionOrigins = () => compatibleBrowserOrigins(deletionOrigin());
 export function assertDeletionOrigin(origin) {
-  if (!deletionOrigin() || origin !== deletionOrigin()) throw new HttpError(403, 'Use the official GleencIt account deletion page.');
+  if (!deletionOrigins().includes(origin)) throw new HttpError(403, 'Use the official GleencIt account deletion page.');
 }
 // Only the emailed proof can identify the account to the confirmation endpoint.
 // Never return the token, account identity, or whether email was sent to the browser.

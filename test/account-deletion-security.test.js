@@ -37,6 +37,12 @@ test('website proof requires an emailed token and password; no GET mutation, no 
   assert.equal(db.prepare('SELECT is_active FROM users WHERE id=?').get('deletion-member').is_active,1);
   assert.throws(()=>assertDeletionOrigin('https://evil.example.test'),{status:403});
   assert.doesNotThrow(()=>assertDeletionOrigin('https://api.example.test'));
+  const previousOrigin=process.env.ACCOUNT_DELETION_ORIGIN;
+  try {
+    process.env.ACCOUNT_DELETION_ORIGIN='https://api.gleencit.com';
+    for(const origin of ['https://api.gleenc.com','https://api.gleencit.com']) assert.doesNotThrow(()=>assertDeletionOrigin(origin));
+    for(const origin of ['https://api.gleencit.com.evil.test','https://api.example.test','null',undefined]) assert.throws(()=>assertDeletionOrigin(origin),{status:403});
+  } finally { process.env.ACCOUNT_DELETION_ORIGIN=previousOrigin; }
   let sent=0;
   await issueDeletionLink('deletion-member@example.test',{send:async()=>{sent++;}});
   await issueDeletionLink('missing@example.test',{send:async()=>{sent++;}});

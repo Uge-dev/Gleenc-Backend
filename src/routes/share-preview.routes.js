@@ -2,7 +2,7 @@ import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { db } from '../db/database.js';
 import { person } from '../shared/social.js';
-import { mobilePublicOrigin, PUBLIC_MOBILE_ORIGIN } from '../shared/public-mobile-origin.js';
+import { mobilePublicOrigin, isHostedMobileOrigin } from '../shared/public-mobile-origin.js';
 import { getSocialPost } from '../shared/community.js';
 import { productRow, publicProduct } from '../shared/catalogue.js';
 import { cloudMediaUrl } from '../shared/media-file-storage.js';
@@ -10,11 +10,12 @@ import { cloudMediaUrl } from '../shared/media-file-storage.js';
 export const sharePreviewRouter = express.Router();
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 const publicOrigin = () => mobilePublicOrigin('SHARE_PUBLIC_ORIGIN');
+const previewCsp = origin => "default-src 'none'; img-src 'self' https://res.cloudinary.com" + (isHostedMobileOrigin(origin) ? ' ' + origin : '') + "; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export const sharePreviewsAvailable = () => !!publicOrigin();
 function safeImage(value, origin) {
   if (typeof value !== 'string') return null;
   if (/^\/api\/v2\/media\/[\w-]+\/public$/.test(value)) return origin + value;
-  try { const local = new URL(value); if ((local.origin === origin || (origin === PUBLIC_MOBILE_ORIGIN && local.origin === 'https://gleank.onrender.com')) && /^\/api\/v2\/media\/[\w-]+\/public$/.test(local.pathname) && !local.search && !local.hash) return origin + local.pathname; } catch {}
+  try { const local = new URL(value); if ((local.origin === origin || (isHostedMobileOrigin(origin) && isHostedMobileOrigin(local.origin))) && !local.username && !local.password && /^\/api\/v2\/media\/[\w-]+\/public$/.test(local.pathname) && !local.search && !local.hash) return origin + local.pathname; } catch {}
   const cloud = cloudMediaUrl(value);
   if (!cloud || !new URL(cloud).pathname.includes('/image/upload/')) return null;
   return cloud;
@@ -58,7 +59,7 @@ export function serveSharePreview(req, res) {
       const preview = new URL('/share/profile/' + encodeURIComponent(account.id), origin);
       const target = shareContentTarget('profile', account.id);
       const developmentTarget = req.query.dev === '1' ? shareContentTarget('profile', account.id, undefined, true) : undefined;
-      res.set('Content-Security-Policy', "default-src 'none'; img-src 'self' https://res.cloudinary.com; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").set('Cache-Control', 'no-store').type('html').send(sharePreviewHtml({ title, description, image: safeImage(data.avatarUrl, origin), target, preview: preview.href, profile: true, developmentTarget }));
+      res.set('Content-Security-Policy', previewCsp(origin)).set('Cache-Control', 'no-store').type('html').send(sharePreviewHtml({ title, description, image: safeImage(data.avatarUrl, origin), target, preview: preview.href, profile: true, developmentTarget }));
       return;
     }
     const social = req.params.kind === 'social';
@@ -74,7 +75,7 @@ export function serveSharePreview(req, res) {
     const image = (!social && safeImage(data.posterUrl, origin)) || (data.media || []).map(item => item.kind === 'image' ? safeImage(item.url, origin) : null).find(Boolean) || (data.media || []).map(item => item.kind === 'video' ? videoPoster(item.url) : null).find(Boolean) || null;
     const preview = new URL('/share/' + req.params.kind + '/' + encodeURIComponent(req.params.id), origin);
     if (post) preview.searchParams.set('post', post);
-    res.set('Content-Security-Policy', "default-src 'none'; img-src 'self' https://res.cloudinary.com; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").set('Cache-Control', 'public, max-age=60').type('html').send(sharePreviewHtml({ title, description, image, target, preview: preview.href, developmentTarget }));
+    res.set('Content-Security-Policy', previewCsp(origin)).set('Cache-Control', 'public, max-age=60').type('html').send(sharePreviewHtml({ title, description, image, target, preview: preview.href, developmentTarget }));
   } catch { res.set('Cache-Control', 'no-store').sendStatus(404); }
 }
 sharePreviewRouter.get('/:kind/:id', serveSharePreview);
