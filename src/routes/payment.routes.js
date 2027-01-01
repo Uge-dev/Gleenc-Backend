@@ -1,3 +1,4 @@
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { requireAuth, requireEmailVerified } from "../middleware/auth.js";
@@ -23,14 +24,14 @@ const paystackWebhookLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const paymentInitializeLimiter = rateLimit({
+const paymentInitializeLimiter = persistentRateLimit("legacy-payment-init", {
   windowMs: 15 * 60 * 1000,
   limit: 30,
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
 
-const paymentVerifyLimiter = rateLimit({
+const paymentVerifyLimiter = persistentRateLimit("legacy-payment-verify", {
   windowMs: 5 * 60 * 1000,
   limit: 40,
   standardHeaders: "draft-8",

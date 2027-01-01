@@ -7,10 +7,14 @@ import helmet from "helmet";
 import crypto from "node:crypto";
 import path from "node:path";
 import { env } from "./config/env.js";
+import { proxyTrust } from "./config/infrastructure-security.js";
+import { browserOriginGuard } from "./middleware/browser-origin.js";
+import { sessionCookieName } from "./lib/session.js";
 import { cleanExpiredSessions, db } from "./db/database.js";
 import { assertBetaWalletIsolation } from "./shared/beta-wallet-guard.js";
 import { runStage3Migrations } from "./db/stage3-migrations.js";
 import { optionalAuth } from "./middleware/auth.js";
+import { staffRequestGuard, legacyStaffOrigin } from "./middleware/staff-guard.js";
 import {
   errorHandler,
   notFoundHandler,
@@ -50,6 +54,7 @@ import { migrateShared } from './shared/migrations.js';
 import { syncLegacyPosts } from './shared/discovery.js';
 import { mobilePaymentReturnRouter } from "./routes/mobile-payment-return.routes.js";
 import { sharePreviewRouter } from "./routes/share-preview.routes.js";
+import { appLinkAssociationRouter } from "./routes/app-link-association.routes.js";
 import { sharedRouter } from './routes/shared/api.routes.js';
 import { deliveryResponseOrigin } from './shared/delivery-followups.js';
 
@@ -67,7 +72,7 @@ function normalizeCorsOrigin(value) {
 }
 
 const allowedCorsOrigins = new Set(
-  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin(), deletionOrigin()]
+  [...(env.corsOrigins || [env.frontendUrl]), deliveryResponseOrigin(), operationsOrigin(), deletionOrigin(), legacyStaffOrigin()]
     .filter(Boolean)
     .map(normalizeCorsOrigin)
     .filter(Boolean),
@@ -85,7 +90,7 @@ const corsOptions = {
       return;
     }
 
-    const error = new Error(`CORS origin is not allowed: ${origin}`);
+    const error = new Error("CORS origin is not allowed.");
     error.status = 403;
     callback(error);
   },
@@ -93,13 +98,10 @@ const corsOptions = {
   optionsSuccessStatus: 204,
 };
 
-app.set("trust proxy", 1);
+app.set("trust proxy", proxyTrust());
 app.use((req, res, next) => {
-  const existingId = req.get("x-request-id");
-  const requestId =
-    existingId && /^[A-Za-z0-9._:-]{8,100}$/.test(existingId)
-      ? existingId
-      : crypto.randomUUID();
+  // Server-generated IDs avoid logging an arbitrary client-supplied value.
+  const requestId = crypto.randomUUID();
 
   req.requestId = requestId;
   res.setHeader("X-Request-Id", requestId);
@@ -123,6 +125,8 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
 app.use("/uploads", express.static(path.resolve(env.uploadsPath)));
 app.use(optionalAuth);
+app.use(browserOriginGuard({ enabled: env.isProduction, allowedOrigins: allowedCorsOrigins, userOrigins: new Set(env.corsOrigins), sessionCookieName }));
+app.use(staffRequestGuard);
 
 app.get("/", (_req, res) => {
   res.json({
@@ -145,6 +149,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.use("/account-deletion", accountDeletionRouter);
+app.use("/.well-known", appLinkAssociationRouter);
 app.use("/share", sharePreviewRouter);
 app.use("/payment/mobile-return", mobilePaymentReturnRouter);
 app.use("/api/v2/admin/operations", adminOperationsRouter);

@@ -22,7 +22,7 @@ const {verifyEmailToken,createEmailVerificationToken}=await import('../src/servi
 const users={},media={};
 const call=(who,method,route,body)=>{const req=request(app)[method]('/api/v2'+route);if(users[who])req.set('Authorization','Bearer '+users[who].session.accessToken);if(body!==undefined)req.send(body);return req;};
 const ok=async req=>{const response=await req;assert.equal(response.status,200,JSON.stringify(response.body));return response.body.data;};
-async function register(who){users[who]=await ok(call(null,'post','/auth/register',{name:'Test '+who,email:who+'@repair.test',password:'StrongPassword123!',client:'mobile'}));await ok(call(who,'post','/me/terms',{version:TERMS_VERSION}));return users[who];}
+async function register(who){const phone={seller:'+2348012345691',other:'+2348012345692',admin:'+2348012345693'}[who];assert.ok(phone,'test registration requires a unique phone fixture');users[who]=await ok(call(null,'post','/auth/register',{name:'Test '+who,email:who+'@repair.test',phone,password:'StrongPassword123!',client:'mobile'}));await ok(call(who,'post','/me/terms',{version:TERMS_VERSION}));return users[who];}
 
 test('welcome alerts are persisted once and refreshing an account preserves read state',async()=>{
  await register('seller');await register('other');await register('admin');
@@ -38,11 +38,13 @@ test('profile updates fill an existing empty completion timestamp and Tier 1 is 
  db.prepare("INSERT INTO account_profiles(user_id,username,display_name,bio,activities,interests,completed_at,updated_at) VALUES(?,'','','','[]','[]','',?) ON CONFLICT(user_id) DO UPDATE SET completed_at=''").run(uid,new Date().toISOString());
  await ok(call('seller','patch','/me/profile',{profile:{name:'Test Seller',username:'repair_seller',country:'Nigeria',state:'Delta',city:'Warri',activities:['selling']}}));
  assert(db.prepare('SELECT completed_at FROM account_profiles WHERE user_id=?').get(uid).completed_at);
+ const beforeSelling=await ok(call('seller','get','/me/verification'));assert.equal(beforeSelling.tier,0);assert(beforeSelling.missingRequirements.includes('selling'));
  await ok(call('seller','put','/me/selling',{name:'Repair Store',coverage:'Delta',deliveryFee:0,deliveryDays:2,dispatchAddress:'5 Test Street',phone:'08012345678'}));
- let status=await ok(call('seller','get','/me/verification'));assert.equal(status.tier,0);assert.equal(status.checks.phone,false);assert(status.missingRequirements.includes('phone'));
- // A user-supplied phone string is not proof of verification. Only a provider-approved flag completes this check.
+ await ok(call('seller','put','/catalogue/coverage',{worldwide:false,countries:['Nigeria'],states:['Delta'],regions:[],localities:[]}));
+ let status=await ok(call('seller','get','/me/verification'));assert.equal(status.tier,1);assert.equal(status.checks.phone,false);assert(!status.missingRequirements.includes('phone'));assert.equal(status.status,'approved');
+ // Phone verification is optional for Tier 1. Simulate a provider-approved flag only in this isolated test DB, and confirm that it does not re-award the tier.
  db.prepare('UPDATE users SET phone_verified=1,phone_verified_at=? WHERE id=?').run(new Date().toISOString(),uid);
- status=await ok(call('seller','get','/me/verification'));assert.equal(status.tier,1);assert.equal(status.status,'approved');assert.equal(db.prepare('SELECT approved_tier FROM shared_verification WHERE user_id=?').get(uid).approved_tier,1);
+ status=await ok(call('seller','get','/me/verification'));assert.equal(status.tier,1);assert.equal(status.checks.phone,true);assert.equal(status.status,'approved');assert.equal(db.prepare('SELECT approved_tier FROM shared_verification WHERE user_id=?').get(uid).approved_tier,1);
  await ok(call('seller','get','/me/verification'));
  assert.equal(db.prepare("SELECT COUNT(*) n FROM shared_notifications WHERE user_id=? AND kind='tier-approved'").get(uid).n,1);
 });
@@ -86,7 +88,7 @@ test('Tier 3 reuses approved identity and requires distinct additional evidence 
 
 test('drafts remain private, published posts appear in feed, and future schedules stay hidden',async()=>{
  db.prepare("UPDATE stores SET verified=1,verification_status='verified' WHERE owner_id=?").run(users.seller.user.id);
- const body={name:'Test product',description:'A real listing',category:'Kitchen',priceKobo:100000,stock:3,mediaIds:[media.product],publication:'draft'};
+ const body={name:'Test product',description:'A real listing',category:'Kitchen',priceKobo:100000,stock:3,mediaIds:[media.product],imageAiUse:[{mediaId:media.product,use:'none'}],publication:'draft'};
  const draft=await ok(call('seller','post','/products',body));
  assert(!(await ok(call(null,'get','/feed'))).posts.some(post=>post.product.id===draft.id));
  await ok(call('seller','put','/products/'+draft.id,{...body,publication:'publish'}));

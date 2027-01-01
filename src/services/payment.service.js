@@ -1,4 +1,7 @@
-import { applyTransfer } from './settlement.service.js';
+import { verifyLegacyTransfer } from './settlement.service.js';
+import { isPaystackAuthorizationUrl } from '../shared/paystack-url.js';
+import { providerRequest } from '../shared/payments.js';
+import { lockUsers, notify } from '../shared/core.js';
 import crypto from "node:crypto";
 import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
@@ -23,10 +26,7 @@ function nowIso() {
 }
 
 function reference(prefix) {
-  return `${prefix}-${Date.now()}-${Math.random()
-    .toString(36)
-    .slice(2, 8)
-    .toUpperCase()}`;
+  return `${prefix}-${crypto.randomUUID()}`;
 }
 
 function parseMetadata(value) {
@@ -75,7 +75,7 @@ function expectedTargetIdForPayment(row) {
 function assertPaystackTransactionMatches(row, data = {}) {
   const metadata = parseProviderMetadata(data);
   const paidAmountKobo = Number(data.amount || 0);
-  const currency = String(data.currency || "NGN").toUpperCase();
+  const currency = data.currency;
   const expectedTargetId = expectedTargetIdForPayment(row);
   const mismatches = [];
 
@@ -83,13 +83,15 @@ function assertPaystackTransactionMatches(row, data = {}) {
     mismatches.push("reference");
   }
 
-  if (paidAmountKobo !== Number(row.amount_kobo)) {
+  if (!Number.isSafeInteger(paidAmountKobo) || paidAmountKobo <= 0 || (typeof data.amount !== "number" && !(typeof data.amount === "string" && /^\d+$/.test(data.amount))) || paidAmountKobo !== Number(row.amount_kobo)) {
     mismatches.push("amount");
   }
 
-  if (currency !== String(row.currency || "NGN").toUpperCase()) {
+  if (currency !== row.currency || currency !== "NGN") {
     mismatches.push("currency");
   }
+
+  if (!["test","live"].includes(env.paystackMode) || data.domain !== env.paystackMode) mismatches.push("environment");
 
   if (String(metadata.app || "") !== "gleenc") {
     mismatches.push("app metadata");
@@ -266,8 +268,10 @@ function serializePayment(row, options = {}) {
   if (!row) return null;
 
   const metadata = parseMetadata(row.metadata);
+  const paymentUnderReview=!!db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=?").get(row.reference);
   const payment = {
     id: row.id,
+    paymentUnderReview,
     reference: row.reference,
     provider: row.provider,
     purpose: row.purpose,
@@ -278,11 +282,11 @@ function serializePayment(row, options = {}) {
     amount: row.amount_kobo / 100,
     currency: row.currency,
     status: row.status,
-    authorizationUrl: options.publicView ? "" : row.authorization_url,
+    authorizationUrl: options.publicView || row.status !== "initialized" || paymentUnderReview || (row.provider==="paystack" && !isPaystackAuthorizationUrl(row.authorization_url)) ? "" : row.authorization_url,
     providerReference: options.publicView ? "" : row.provider_reference || "",
     providerStatus: metadata.providerStatus || "",
     redirectPath: getPaymentRedirectPath(row),
-    successPath: getPaymentSuccessPath(row),
+    successPath: paymentUnderReview ? "/orders" : getPaymentSuccessPath(row),
     summary: options.includeSummary ? getPaymentSummary(row) : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -303,7 +307,7 @@ function findPaymentByReference(paymentReference) {
 
 function findUser(userId) {
   const user = db
-    .prepare("SELECT id, name, email, role FROM users WHERE id = ?")
+    .prepare("SELECT id, name, email, role FROM users WHERE id = ? AND is_active=1")
     .get(userId);
 
   if (!user) {
@@ -343,101 +347,9 @@ function createLocalAuthorizationUrl(paymentReference) {
   return `${env.frontendUrl}/payment/callback?reference=${encodeURIComponent(paymentReference)}`;
 }
 
-function requirePaystackConfig() {
-  if (!env.paystackSecretKey) {
-    throw new HttpError(500, "Paystack secret key is not configured.");
-  }
-
-  if (env.paystackMode === "test") {
-    if (!env.paystackSecretKey.startsWith("sk_test_")) {
-      throw new HttpError(
-        500,
-        "PAYSTACK_MODE=test requires a Paystack test secret key that starts with sk_test_.",
-      );
-    }
-    if (env.isProduction && !env.allowPaystackTestKeysInProduction) {
-      throw new HttpError(
-        500,
-        "Production Paystack test mode requires ALLOW_PAYSTACK_TEST_KEYS_IN_PRODUCTION=true.",
-      );
-    }
-    return;
-  }
-
-  if (env.paystackMode === "live") {
-    if (!env.paystackSecretKey.startsWith("sk_live_")) {
-      throw new HttpError(
-        500,
-        "PAYSTACK_MODE=live requires a Paystack live secret key that starts with sk_live_.",
-      );
-    }
-    return;
-  }
-
-  if (
-    env.isProduction &&
-    !env.paystackSecretKey.startsWith("sk_live_") &&
-    !(
-      env.allowPaystackTestKeysInProduction &&
-      env.paystackSecretKey.startsWith("sk_test_")
-    )
-  ) {
-    throw new HttpError(
-      500,
-      "Production Paystack payments must use a live secret key, or set PAYSTACK_MODE=test while testing with sk_test_ keys.",
-    );
-  }
-
-  if (
-    !env.isProduction &&
-    !env.paystackSecretKey.startsWith("sk_test_") &&
-    !env.paystackSecretKey.startsWith("sk_live_")
-  ) {
-    throw new HttpError(
-      500,
-      "Paystack secret key must start with sk_test_ or sk_live_.",
-    );
-  }
-}
-
 async function paystackRequest(path, options = {}) {
-  requirePaystackConfig();
-
-  let response;
-
-  try {
-    response = await fetch(`${env.paystackBaseUrl || "https://api.paystack.co"}${path}`, {
-      ...options,
-      headers: {
-        Authorization: `Bearer ${env.paystackSecretKey}`,
-        "Content-Type": "application/json",
-        ...(options.headers || {}),
-      },
-    });
-  } catch (error) {
-    throw new HttpError(
-      502,
-      "Payment checkout could not be started because Paystack could not be reached. Please try again shortly.",
-      {
-        provider: "paystack",
-        reason: error?.code || error?.name || "network_error",
-      },
-    );
-  }
-
-  const body = await response.json().catch(() => ({}));
-
-  if (!response.ok || body.status === false) {
-    throw new HttpError(
-      response.status || 502,
-      body.message || "Paystack request failed.",
-      body,
-    );
-  }
-
-  return body;
+  return {data:await providerRequest(path, options.body ? JSON.parse(options.body) : undefined)};
 }
-
 function getPaystackCallbackUrl() {
   return (
     env.paystackCallbackUrl ||
@@ -470,7 +382,7 @@ async function initializeWithPaystack({
     }),
   });
 
-  if (!response?.data?.authorization_url) {
+  if (response?.data?.reference !== paymentReference || !isPaystackAuthorizationUrl(response?.data?.authorization_url)) {
     throw new HttpError(502, "Paystack did not return a payment checkout link.");
   }
 
@@ -795,7 +707,7 @@ function updatePaymentFromProvider(row, providerResponse, internalStatus) {
       channel: data.channel || "",
       paidAt: data.paid_at || null,
       verifiedAt: now,
-      paystackResponse: providerResponse,
+      // Do not persist full provider responses (card authorizations and customer PII).
     }),
     now,
     row.id,
@@ -813,7 +725,7 @@ function recordPaymentEvent({ row = null, reference = "", eventType, providerSta
     reference || row?.reference || "",
     eventType,
     providerStatus,
-    JSON.stringify(payload || {}),
+    JSON.stringify({event:eventType,reference:reference || row?.reference || "",status:providerStatus}),
     nowIso(),
   );
 }
@@ -872,76 +784,72 @@ function verifyPaystackWebhookSignature(rawBody, signature) {
   }
 }
 
+function relatedParticipants(row) {
+  const order=row.order_id ? db.prepare("SELECT seller_id FROM orders WHERE id=?").get(row.order_id) :
+    row.used_order_id ? db.prepare("SELECT seller_id FROM used_market_orders WHERE id=?").get(row.used_order_id) : null;
+  const earners=row.order_id ? db.prepare("SELECT seller_id FROM earning_payouts WHERE order_id=?").all(row.order_id).map(x=>x.seller_id) : [];
+  return [row.user_id,order?.seller_id,...earners];
+}
+function legacyIncident(row, kind) {
+  const created=db.prepare("INSERT INTO shared_payment_incidents(reference,kind,target_id,created_at) VALUES(?,?,?,?) ON CONFLICT(reference,kind) DO NOTHING").run(row.reference,kind,row.id,nowIso());
+  if (!created.changes) return;
+  for(const who of new Set(relatedParticipants(row).filter(Boolean))) {
+    db.prepare("INSERT INTO shared_wallet_holds(user_id,reason,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason WHERE shared_wallet_holds.reason='seller_refund_liability'").run(who,"Legacy payment requires finance reconciliation",nowIso());
+    notify(who,"payment",row.id,"",{status:"financial_review"});
+  }
+  if(row.order_id) {
+    db.prepare("UPDATE payouts SET status='blocked',hold_reason='Payment requires financial review',updated_at=? WHERE order_id=? AND status NOT IN ('released','refunded')").run(nowIso(),row.order_id);
+    db.prepare("UPDATE earning_payouts SET status='blocked',hold_reason='Payment requires financial review',updated_at=? WHERE order_id=? AND status<>'released'").run(nowIso(),row.order_id);
+  }
+}
+function applyCanonicalPayment(row, response, dispute=false) {
+  const data=response.data;
+  assertPaystackTransactionMatches(row,data);
+  return transaction(()=>{
+    lockUsers(relatedParticipants(row));
+    const current=findPaymentByReference(row.reference);
+    if(!current || current.provider!=="paystack") throw new HttpError(409,"Payment reference changed.");
+    if(dispute || data.status==="reversed") {
+      legacyIncident(current,dispute?"legacy_charge_disputed":"legacy_charge_reversed");
+      return current;
+    }
+    if(current.status==="paid" || db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=?").get(current.reference)) return current;
+    if(data.status==="success") {
+      // Serialize with cancellation/fulfilment changes, not just competing callbacks.
+      if(current.order_id)db.prepare("UPDATE orders SET updated_at=updated_at WHERE id=?").run(current.order_id);
+      else if(current.used_order_id)db.prepare("UPDATE used_market_orders SET updated_at=updated_at WHERE id=?").run(current.used_order_id);
+      const target=current.order_id ? db.prepare("SELECT payment_status,status,total_kobo FROM orders WHERE id=? AND buyer_id=?").get(current.order_id,current.user_id) :
+        current.used_order_id ? db.prepare("SELECT payment_status,status,total_kobo FROM used_market_orders WHERE id=? AND buyer_id=?").get(current.used_order_id,current.user_id) : null;
+      const unsafeTarget=current.purpose!=="seller_subscription" && (!target || target.payment_status==="paid" || target.payment_status==="refunded" || ["cancelled","disputed"].includes(target.status) || Number(target.total_kobo)!==Number(current.amount_kobo));
+      const newerSubscription=current.purpose==="seller_subscription" && db.prepare("SELECT 1 FROM payment_transactions WHERE user_id=? AND purpose='seller_subscription' AND status='paid' AND id<>? AND created_at>=?").get(current.user_id,current.id,current.created_at);
+      if(unsafeTarget || newerSubscription) legacyIncident(current,"legacy_duplicate_or_late_charge");
+      else applySuccessfulPayment(current,response);
+      updatePaymentFromProvider(current,response,"paid");
+    } else if(["failed","abandoned"].includes(data.status)) {
+      updatePaymentFromProvider(current,response,internalStatusFromPaystackStatus(data.status));
+    }
+    return findPaymentByReference(current.reference);
+  });
+}
 async function verifyPaymentRow(row) {
-  if (row.status === "paid") {
-    return findPaymentByReference(row.reference);
-  }
-
   if (row.provider === "local") {
-    if (env.isProduction) {
-      throw new HttpError(403, "Local payment verification is disabled in production.");
-    }
-
-    transaction(() => {
-      applySuccessfulPayment(row, {
-        data: {
-          status: "success",
-          paid_at: nowIso(),
-        },
-      });
-
-      db.prepare(`
-        UPDATE payment_transactions
-        SET status = 'paid',
-            provider_reference = ?,
-            metadata = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(
-        `local-verified-${Date.now()}`,
-        stringifyMetadata(row, {
-          providerStatus: "success",
-          verifiedAt: nowIso(),
-        }),
-        nowIso(),
-        row.id,
-      );
+    if (env.isProduction || env.paymentProvider!=="local") throw new HttpError(403,"Local payment verification is disabled.");
+    return transaction(()=>{
+      lockUsers(relatedParticipants(row));
+      const current=findPaymentByReference(row.reference);
+      if(current.status==="paid") return current;
+      if(current.status!=="initialized") throw new HttpError(409,"Payment is not payable.");
+      applySuccessfulPayment(current,{data:{status:"success",paid_at:nowIso()}});
+      updatePaymentFromProvider(current,{data:{status:"success"}},"paid");
+      return findPaymentByReference(current.reference);
     });
-
-    return findPaymentByReference(row.reference);
   }
-
-  if (row.provider !== "paystack") {
-    throw new HttpError(422, "Unsupported payment provider.");
-  }
-
-  const providerResponse = await paystackRequest(
-    `/transaction/verify/${encodeURIComponent(row.reference)}`,
-    { method: "GET" },
-  );
-
-  const data = providerResponse?.data || {};
-  const providerStatus = String(data.status || "");
-  const internalStatus = internalStatusFromPaystackStatus(providerStatus);
-
-  if (providerStatus === "success") {
-    try {
-      assertPaystackTransactionMatches(row, data);
-    } catch (error) {
-      updatePaymentFromProvider(row, providerResponse, "failed");
-      throw error;
-    }
-
-    transaction(() => {
-      applySuccessfulPayment(row, providerResponse);
-      updatePaymentFromProvider(row, providerResponse, "paid");
-    });
-
-    return findPaymentByReference(row.reference);
-  }
-
-  updatePaymentFromProvider(row, providerResponse, internalStatus);
-  return findPaymentByReference(row.reference);
+  if (row.provider !== "paystack") throw new HttpError(422,"Unsupported payment provider.");
+  // A verified historical paid record remains available during an outage.
+  let response;
+  try {response=await paystackRequest("/transaction/verify/"+encodeURIComponent(row.reference),{method:"GET"});}
+  catch(error){if(row.status==="paid")return findPaymentByReference(row.reference);throw error;}
+  return applyCanonicalPayment(row,response);
 }
 
 export async function initializePayment(userId, input) {
@@ -986,18 +894,6 @@ export async function initializePayment(userId, input) {
     }
 
     const subscription = assertSellerSubscriptionCanStartCheckout(userId);
-    const existingPending = findRecentPendingSellerSubscriptionPayment(userId);
-    if (existingPending) {
-      if (existingPending.provider === "paystack") {
-        const checkedPayment = await verifyPaymentRow(existingPending);
-        if (checkedPayment?.status === "initialized") {
-          return serializePayment(checkedPayment);
-        }
-      } else if (!env.isProduction) {
-        return serializePayment(existingPending);
-      }
-    }
-
     const store = findStoreForSeller(userId);
     subscriptionId = subscription.id || null;
     amountKobo = subscription.amountKobo || env.sellerMonthlyFeeKobo;
@@ -1008,54 +904,44 @@ export async function initializePayment(userId, input) {
     }
   }
 
-  const paymentReference = reference(prefix);
   const provider = env.paymentProvider || "local";
-
-  if (env.isProduction && provider !== "paystack") {
-    throw new HttpError(500, "Production payments must use Paystack verification.");
-  }
-
-  let authorizationUrl = "";
-  let paystackAccessCode = "";
-
-  if (provider === "paystack") {
-    const paystack = await initializeWithPaystack({
-      user,
-      paymentReference,
-      amountKobo,
-      purpose,
-      targetId: targetId || subscriptionId || userId,
-    });
-
-    authorizationUrl = paystack.authorizationUrl;
-    paystackAccessCode = paystack.accessCode;
-  } else {
-    authorizationUrl = createLocalAuthorizationUrl(paymentReference);
-  }
-
-  insertPaymentTransaction({
-    paymentReference,
-    provider,
-    purpose,
-    orderId,
-    usedOrderId,
-    subscriptionId,
-    userId,
-    amountKobo,
-    authorizationUrl,
-    metadata: {
-      targetId: targetId || subscriptionId || userId,
-      sellerId: purpose === "seller_subscription" ? user.id : "",
-      sellerEmail: purpose === "seller_subscription" ? user.email : "",
-      storeId: purpose === "seller_subscription" ? findStoreForSeller(userId)?.id || "" : "",
-      subscriptionId: subscriptionId || "",
-      expectedAmountKobo: amountKobo,
-      paystackAccessCode,
-      initializedAt: nowIso(),
-    },
+  if (env.isProduction && provider!=="paystack") throw new HttpError(503,"Production payments must use Paystack verification.");
+  if (!Number.isSafeInteger(Number(amountKobo)) || Number(amountKobo)<=0) throw new HttpError(422,"Invalid payment amount.");
+  const target=targetId || subscriptionId || userId;
+  // Claim the local reference before any non-transactional provider request.
+  const attempt=transaction(()=>{
+    lockUsers([userId]);
+    findUser(userId);
+    if (purpose==="store_order" && Number(getStoreOrderForPayment(userId,orderId,{payAtDelivery:Boolean(input?.payAtDelivery)}).total_kobo)!==Number(amountKobo))throw new HttpError(409,"Order total changed.");
+    else if(purpose==="used_order" && Number(getUsedOrderForPayment(userId,usedOrderId).total_kobo)!==Number(amountKobo))throw new HttpError(409,"Order total changed.");
+    if(purpose==="seller_subscription")assertSellerSubscriptionCanStartCheckout(userId);
+    const existing=purpose==="seller_subscription" ?
+      db.prepare("SELECT * FROM payment_transactions WHERE user_id=? AND purpose=? AND status='initialized' ORDER BY created_at DESC LIMIT 1").get(userId,purpose) :
+      db.prepare("SELECT * FROM payment_transactions WHERE user_id=? AND purpose=? AND (order_id=? OR used_order_id=?) AND status IN ('initialized','paid') ORDER BY created_at DESC LIMIT 1").get(userId,purpose,orderId||"",usedOrderId||"");
+    if(existing) {
+      if(existing.provider!==provider || Number(existing.amount_kobo)!==Number(amountKobo)) throw new HttpError(409,"Existing payment needs financial review.");
+      return {row:existing,start:false};
+    }
+    const paymentReference=reference(prefix);
+    insertPaymentTransaction({paymentReference,provider,purpose,orderId,usedOrderId,subscriptionId,userId,amountKobo,authorizationUrl:provider==="local"?createLocalAuthorizationUrl(paymentReference):"",metadata:{targetId:target,expectedAmountKobo:amountKobo,initializedAt:nowIso()}});
+    return {row:findPaymentByReference(paymentReference),start:true};
   });
-
-  return serializePayment(findPaymentByReference(paymentReference));
+  let row=attempt.row;
+  if(provider==="local" || row.status==="paid")return serializePayment(row);
+  let start=attempt.start;
+  if(!start && !row.authorization_url) {
+    // Resume the same reference only after the provider confirms it does not
+    // exist and the original request has had time to finish.
+    try {return serializePayment(await verifyPaymentRow(row));}
+    catch(error) {
+      if(!error.providerMissing || Date.now()-Date.parse(row.updated_at)<60_000) throw error;
+      start=!!db.prepare("UPDATE payment_transactions SET updated_at=? WHERE id=? AND status='initialized' AND authorization_url='' AND updated_at=?").run(nowIso(),row.id,row.updated_at).changes;
+    }
+  }
+  if(!start)return serializePayment(findPaymentByReference(row.reference));
+  const result=await initializeWithPaystack({user,paymentReference:row.reference,amountKobo,purpose,targetId:target});
+  db.prepare("UPDATE payment_transactions SET authorization_url=?,updated_at=? WHERE id=? AND status='initialized' AND authorization_url=''").run(result.authorizationUrl,nowIso(),row.id);
+  return serializePayment(findPaymentByReference(row.reference));
 }
 
 export async function initializePayAtDeliveryPayment(userId, orderId) {
@@ -1110,88 +996,39 @@ export async function verifyPublicPayment(paymentReference, viewerUserId = "") {
     throw new HttpError(404, "Payment reference was not found.");
   }
 
+  const isOwner = Boolean(viewerUserId && row.user_id === viewerUserId);
+  if(row.provider==="local" && !isOwner) throw new HttpError(404,"Payment reference was not found.");
   const payment = await verifyPaymentRow(row);
-  const isOwner = Boolean(viewerUserId && payment.user_id === viewerUserId);
 
-  return serializePayment(payment, {
-    publicView: true,
-    includeSummary: payment.status === "paid" && isOwner,
-  });
+  const view=serializePayment(payment,{publicView:true,includeSummary:payment.status==="paid"&&isOwner});
+  if(!isOwner) return {reference:view.reference,status:view.status,providerStatus:view.providerStatus,paymentUnderReview:view.paymentUnderReview,redirectPath:"/orders",successPath:"/orders"};
+  return view;
 }
 
 export async function handlePaystackWebhook({ rawBody, body, signature }) {
-  const payload = body && typeof body === "object" && !Buffer.isBuffer(body)
-    ? body
-    : JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : String(rawBody || "{}"));
-
-  const raw = rawBody || JSON.stringify(payload);
-  if (!verifyPaystackWebhookSignature(raw, signature)) {
-    throw new HttpError(401, "Invalid Paystack webhook signature.");
-  }
-
-  const eventType = String(payload?.event || "");
-  if(eventType.startsWith("transfer.")) return applyTransfer(payload.data);
-  const data = payload?.data || {};
-  const paymentReference = clean(data.reference || payload?.reference || "", 200);
-  const row = paymentReference ? findPaymentByReference(paymentReference) : null;
-  const providerStatus = String(data.status || "");
-  const eventId = clean(
-    payload?.id ||
-      payload?.event_id ||
-      data?.id ||
-      `${eventType || "paystack"}:${paymentReference}:${providerStatus}`,
-    240,
-  );
-
-  const duplicate = reserveWebhookEvent({
-    provider: "paystack",
-    eventId,
-    reference: paymentReference,
-    rawBody,
-    payload,
+  if (!Buffer.isBuffer(rawBody) || !/^[a-f0-9]{128}$/i.test(signature || "") || !verifyPaystackWebhookSignature(rawBody,signature))
+    throw new HttpError(401,"Invalid Paystack webhook signature.");
+  const payload=JSON.parse(rawBody.toString("utf8"));
+  const eventType=String(payload?.event||"");
+  const data=payload?.data||{};
+  if(eventType.startsWith("transfer.")) return verifyLegacyTransfer(String(data.reference||""),eventType);
+  const dispute=eventType.startsWith("charge.dispute.");
+  const ref=clean(dispute?data.transaction?.reference:data.reference,200);
+  const row=ref?findPaymentByReference(ref):null;
+  if(!row || row.provider!=="paystack" || (!dispute && !["charge.success","charge.reversed"].includes(eventType))) return {received:true,ignored:true};
+  // Verify the remote transaction first. Keep deduplication and effects in the
+  // same transaction so temporary errors never permanently consume a webhook.
+  const canonical=await paystackRequest("/transaction/verify/"+encodeURIComponent(ref),{method:"GET"});
+  assertPaystackTransactionMatches(row,canonical.data);
+  if(eventType==="charge.success" && !["success","reversed"].includes(canonical.data.status)) throw new HttpError(409,"Payment is not verified.");
+  if(eventType==="charge.reversed" && canonical.data.status!=="reversed")throw new HttpError(409,"Payment reversal is awaiting provider confirmation.");
+  return transaction(()=>{
+    lockUsers(relatedParticipants(row));
+    const eventId=crypto.createHash("sha256").update(eventType+":"+ref+":"+String(payload.id||payload.event_id||data.id||"")).digest("hex");
+    const duplicate=reserveWebhookEvent({provider:"paystack",eventId,reference:ref,rawBody,payload});
+    const payment=applyCanonicalPayment(row,canonical,dispute);
+    if(duplicate)return {received:true,duplicate:true};
+    recordPaymentEvent({row,reference:ref,eventType,providerStatus:canonical.data.status,payload});
+    return {received:true,payment:serializePayment(payment)};
   });
-
-  if (duplicate) {
-    return {
-      received: true,
-      duplicate: true,
-      payment: row ? serializePayment(row) : null,
-    };
-  }
-
-  recordPaymentEvent({
-    row,
-    reference: paymentReference,
-    eventType: eventType || "unknown",
-    providerStatus,
-    payload,
-  });
-
-  if (!row) {
-    return { received: true, ignored: true, reason: "payment_not_found" };
-  }
-
-  if (row.status === "paid") {
-    return { received: true, payment: serializePayment(row), idempotent: true };
-  }
-
-  if (eventType !== "charge.success" || providerStatus !== "success") {
-    const internalStatus = internalStatusFromPaystackStatus(providerStatus);
-    updatePaymentFromProvider(row, { data }, internalStatus);
-    return { received: true, payment: serializePayment(findPaymentByReference(row.reference)) };
-  }
-
-  try {
-    assertPaystackTransactionMatches(row, data);
-  } catch (error) {
-    updatePaymentFromProvider(row, { data }, "failed");
-    throw error;
-  }
-
-  transaction(() => {
-    applySuccessfulPayment(row, { data });
-    updatePaymentFromProvider(row, { data }, "paid");
-  });
-
-  return { received: true, payment: serializePayment(findPaymentByReference(row.reference)) };
 }

@@ -29,14 +29,16 @@ globalThis.fetch=async(url,options)=>{
  throw new Error('Unexpected external request: '+url);
 };
 test('accounts, profile usernames, policies and tier-zero restrictions use real API records',async()=>{
- for(const who of ['seller','buyer','other','admin']){const r=await ok(call(null,'post','/auth/register',{name:'Test '+who,email:who+'@completion.test',password:'StrongPassword123!',client:'mobile'}));identities[who]=r.user.id;sessions[who]=r.session;await ok(call(who,'post','/me/terms',{version:TERMS_VERSION}));}
+ for(const [who,phone] of [['seller','+2348012345678'],['buyer','+2348012345679'],['other','+2348012345680'],['admin','+2348012345681']]){const r=await ok(call(null,'post','/auth/register',{name:'Test '+who,email:who+'@completion.test',phone,password:'StrongPassword123!',client:'mobile'}));identities[who]=r.user.id;sessions[who]=r.session;await ok(call(who,'post','/me/terms',{version:TERMS_VERSION}));}
  for(const who of ['seller','buyer'])await ok(call(who,'patch','/me/profile',{profile:{name:'Test '+who,username:'completion'+who,country:'Nigeria',state:'Delta',city:'Warri',activities:who==='seller'?['selling']:[]}}));
  const duplicate=await call('other','patch','/me/profile',{profile:{name:'Other',username:'completionseller',country:'Nigeria',state:'Delta',city:'Warri'}});assert.equal(duplicate.status,409);
  assert.equal((await ok(call('seller','get','/me'))).user.profile.username,'completionseller');
  const policy=await ok(call(null,'get','/legal/privacy'));assert.equal(policy.version,TERMS_VERSION);assert(policy.sections.some(s=>s[0]==='Your choices and rights'));
  const landing=await request(app).get('/api/v2/auth/verification-link?token='+'A'.repeat(43));assert.equal(landing.status,200);assert.match(landing.text,/gleencexpo:\/\/verify-email/);assert.equal(landing.headers['referrer-policy'],'no-referrer');
+ const beforeSelling=await ok(call('seller','get','/me/verification'));assert.equal(beforeSelling.tier,0);assert(beforeSelling.missingRequirements.includes('selling'));
  await ok(call('seller','put','/me/selling',{name:'Completion store',coverage:'Delta',deliveryFee:0,deliveryDays:2,dispatchAddress:'5 Test Road',phone:'08012345678'}));
- assert.equal((await ok(call('seller','get','/me/verification'))).tier,0);
+ await ok(call('seller','put','/catalogue/coverage',{worldwide:false,countries:['Nigeria'],states:['Delta'],regions:[],localities:[]}));
+ const basic=await ok(call('seller','get','/me/verification'));assert.equal(basic.tier,1);assert.equal(basic.checks.phone,false);assert(!basic.missingRequirements.includes('phone'));assert.equal(basic.limitKobo,20_000_000);
 });
 test('phone verification rejects incorrect codes and records provider-verified phone only',async()=>{
  await ok(call('seller','post','/me/phone/request',{phone:'+2348012345678'}));phoneStatus='pending';assert.equal((await call('seller','post','/me/phone/confirm',{code:'111111'})).status,422);assert.equal(db.prepare('SELECT phone_verified FROM users WHERE id=?').get(identities.seller).phone_verified,0);
@@ -47,10 +49,10 @@ test('scanned owner media, tier-one publication limits and variant bounds are en
  const png=await sharp({create:{width:12,height:12,channels:3,background:'#eeeeee'}}).png().toBuffer();
  const upload=await request(app).post('/api/v2/media').set('Authorization','Bearer '+sessions.seller.accessToken).field('kind','image').attach('file',png,'product.png');assert.equal(upload.status,200);data.media=upload.body.data.id;
  db.prepare("UPDATE stores SET verified=1,verification_status='verified' WHERE owner_id=?").run(identities.seller);
- const base={name:'Completion bowl',description:'A real test product',category:'Kitchen',priceKobo:500000,stock:20,mediaIds:[data.media],publication:'publish'};
+ const base={name:'Completion bowl',description:'A real test product',category:'Kitchen',priceKobo:500000,stock:20,mediaIds:[data.media],imageAiUse:[{mediaId:data.media,use:'none'}],publication:'publish'};
  data.product=await ok(call('seller','post','/products',base));data.post=(await ok(call(null,'get','/feed'))).posts.find(p=>p.product.id===data.product.id).id;
- const high=await call('seller','post','/products',{...base,priceKobo:10000001});assert.equal(high.status,403);
- const variant=await call('seller','post','/products',{...base,variants:[{id:'large',priceKobo:10000001,stock:2}]});assert.equal(variant.status,403);
+ const high=await call('seller','post','/products',{...base,priceKobo:20_000_001});assert.equal(high.status,403,JSON.stringify(high.body));
+ const variant=await call('seller','post','/products',{...base,variants:[{id:'large',priceKobo:20_000_001,stock:2}]});assert.equal(variant.status,403,JSON.stringify(variant.body));
  assert.equal((await call('seller','post','/me/verification',{tier:3,legalName:'Seller',documentType:'passport',documentIds:['wrong'],address:'5 Test Road'})).status,422);
 });
 test('verification evidence is owner-scoped and admin review cannot be self-approved',async()=>{
@@ -71,17 +73,17 @@ test('follow, likes, saved products, comments and grouped menu quantities retain
  await ok(call('buyer','post','/products/'+data.product.id+'/like',{}));await ok(call('buyer','put','/saved/'+data.product.id,{}));assert.equal((await ok(call('buyer','get','/saved')))[0].id,data.product.id);
  const comment=await ok(call('buyer','post','/products/'+data.product.id+'/comments',{body:'A real comment'}));assert.equal((await ok(call(null,'get','/products/'+data.product.id+'/comments')))[0].user.id,identities.buyer);
  const notifications=await ok(call('seller','get','/notifications'));assert(notifications.notifications.some(n=>n.kind==='like'&&n.unread));
- const menu=await ok(call('seller','post','/products',{name:'Lunch menu',description:'Choose meal units',category:'Food',priceKobo:0,stock:20,mediaIds:[data.media],publication:'publish',ordering:{format:'menu',groups:[{name:'Rice',min:1,max:2}],components:[{id:'rice',name:'Rice',group:'Rice',unit:'spoon',priceKobo:100000,stock:100,min:0,max:5}]}}));
+ const menu=await ok(call('seller','post','/products',{name:'Lunch menu',description:'Choose meal units',category:'Food',priceKobo:0,stock:20,mediaIds:[data.media],imageAiUse:[{mediaId:data.media,use:'none'}],publication:'publish',ordering:{format:'menu',groups:[{name:'Rice',min:1,max:2}],components:[{id:'rice',name:'Rice',group:'Rice',unit:'spoon',priceKobo:100000,stock:100,min:0,max:5}]}}));
  assert.equal((await call('buyer','post','/quote',{productId:menu.id,components:[{id:'rice',quantity:3}]})).status,422);
  assert.equal((await ok(call('buyer','post','/quote',{productId:menu.id,components:[{id:'rice',quantity:2}]}))).sellerKobo,200000);
 });
-test('offer previews have no side effects, accepted offers preserve exact selections, and 20% caps hold',async()=>{
+test('offer previews preserve exact selections, with 20% offer and 10% resale caps',async()=>{
  const preview=await ok(call('buyer','post','/offers/preview',{productId:data.product.id,discountPercent:20}));assert.equal(preview.sellerKobo,400000);assert.equal(db.prepare('SELECT COUNT(*) n FROM shared_offers').get().n,0);
  assert.equal((await call('buyer','post','/offers',{productId:data.product.id,discountPercent:21})).status,422);
  const offer=await ok(call('buyer','post','/offers',{productId:data.product.id,discountPercent:20}));await ok(call('seller','post','/offers/'+offer.id+'/answer',{decision:'accept'}));
  const owned=await ok(call('buyer','get','/offers/'+offer.id));assert.equal(owned.status,'accepted');assert.equal((await call('other','get','/offers/'+offer.id)).status,404);
  const accepted=await ok(call('buyer','post','/quote',{productId:data.product.id,offerId:offer.id}));assert.equal(accepted.sellerKobo,400000);
- const reshare=await ok(call('buyer','post','/posts/'+data.post+'/reshare',{markupPercent:20}));assert.equal(reshare.markupPercent,20);assert.equal((await call('buyer','post','/posts/'+data.post+'/reshare',{markupPercent:21})).status,422);
+ const reshare=await ok(call('buyer','post','/posts/'+data.post+'/reshare',{markupPercent:10}));assert.equal(reshare.markupPercent,10);assert.equal((await call('buyer','post','/posts/'+data.post+'/reshare',{markupPercent:11})).status,422);
 });
 test('selected cart checkout, wallet escrow and order-only receipts remain authoritative',async()=>{
  const cart=await ok(call('buyer','post','/cart',{productId:data.product.id}));
@@ -103,7 +105,7 @@ test('chat sends once, acknowledges real reads and preserves independent setting
 });
 test('email verification links do not approve accounts on GET and delivery is real-provider-backed',async()=>{
  env.autoVerifyAuth=false;
- const registered=await ok(call(null,'post','/auth/register',{name:'Unverified user',email:'unverified@completion.test',password:'StrongPassword123!',client:'mobile'}));assert.equal(registered.emailVerificationRequired,true);assert.equal(registered.user.emailVerified,false);
+ const registered=await ok(call(null,'post','/auth/register',{name:'Unverified user',email:'unverified@completion.test',phone:'+2348012345682',password:'StrongPassword123!',client:'mobile'}));assert.equal(registered.emailVerificationRequired,true);assert.equal(registered.user.emailVerified,false);
  await new Promise(resolve=>setImmediate(resolve));assert(emails.length>0);const match=emails.at(-1).textContent.match(/token=([A-Za-z0-9_-]+)/);assert(match);
  await request(app).get('/api/v2/auth/verification-link?token='+match[1]).expect(200);assert.equal(db.prepare('SELECT email_verified FROM users WHERE id=?').get(registered.user.id).email_verified,0);
  await request(app).post('/api/auth/verify-email').send({token:match[1]}).expect(200);assert.equal(db.prepare('SELECT email_verified FROM users WHERE id=?').get(registered.user.id).email_verified,1);env.autoVerifyAuth=true;
@@ -133,9 +135,12 @@ test('chat edit, reactions and hide are participant-scoped and server-persisted'
  await ok(call('seller','patch',route,{action:'hide'}));assert(!(await ok(call('seller','get','/conversations/'+c.id+'/messages'))).messages.some(m=>m.id===message.id));assert((await ok(call('buyer','get','/conversations/'+c.id+'/messages'))).messages.some(m=>m.id===message.id));
 });
 test('Apple sign-in validates the hashed nonce, audience and one-time challenge',async()=>{
- const challenge=await ok(call(null,'post','/auth/challenge',{}));
+ // A separate synthetic test client keeps this independent of the previous
+ // test cases' shared IP authentication budget. Production limits stay intact.
+ const appleCall=(route,body)=>request(app).post('/api/v2'+route).set('X-Forwarded-For','192.0.2.42').send(body);
+ const challenge=await ok(appleCall('/auth/challenge',{}));
  const token=jwt.sign({sub:'apple-completion',email:'apple@completion.test',email_verified:true,nonce:challenge.appleNonce},rsa.privateKey,{algorithm:'RS256',keyid:'completion-key',issuer:'https://appleid.apple.com',audience:'com.gleenc.app',expiresIn:300});
  const body={provider:'apple',idToken:token,challengeId:challenge.id,nonce:challenge.nonce,name:'Apple buyer',client:'mobile'};
- const account=await ok(call(null,'post','/auth/identity',body));assert.equal(account.user.email,'apple@completion.test');assert(account.session.refreshToken);const {signInIdentity}=await import('../src/shared/identity.js');await assert.rejects(()=>signInIdentity(body),error=>error.status===401);
+ const account=await ok(appleCall('/auth/identity',body));assert.equal(account.user.email,'apple@completion.test');assert(account.session.refreshToken);assert.equal((await appleCall('/auth/identity',body)).status,401);
 });
 test.after(()=>{globalThis.fetch=originalFetch;});

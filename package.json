@@ -18,7 +18,9 @@
     "verification:backfill:apply": "node src/scripts/backfill-verification.js --apply",
     "test:postgres": "node src/scripts/test-postgres-parity.js",
     "migrate:mobile-beta": "node src/scripts/migrate-mobile-beta.js",
-    "test:durable-media": "node --test test/durable-media.test.js"
+    "test:durable-media": "node --test test/durable-media.test.js",
+    "test:security-operations": "node --test test/security-operations-phase6.test.js",
+    "test:security-infrastructure": "node --test test/security-infrastructure-phase7.test.js"
   },
   "engines": {
     "node": ">=24.0.0"

@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { db, transaction } from "../db/database.js";
 import { HttpError } from "../lib/http-error.js";
 import { createId } from "../lib/ids.js";
@@ -45,7 +46,7 @@ function safeBuildAdminSection(label, builder, fallback = []) {
   try {
     return builder();
   } catch (error) {
-    console.error(`[admin] Could not build ${label}:`, error);
+    logOperationalError("admin-section-failed", error);
     return fallback;
   }
 }

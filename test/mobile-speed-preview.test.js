@@ -30,7 +30,7 @@ test('share preview escapes user text, selects actual public media, rejects miss
   const {now,TERMS_VERSION}=await import('../src/shared/core.js');
   const {createSocialPost}=await import('../src/shared/community.js');
   const {acceptTerms,account}=await import('../src/shared/account.js');
-  const {serveSharePreview,sharePreviewHtml}=await import('../src/routes/share-preview.routes.js');
+  const {serveSharePreview,sharePreviewHtml,shareContentTarget}=await import('../src/routes/share-preview.routes.js');
   const id='share-preview-owner';
   db.prepare("INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?)").run(id,'Preview Author','preview@example.test','not-a-valid-login','buyer',now(),now());
   db.prepare("UPDATE users SET email_verified=1 WHERE id=?").run(id);
@@ -39,9 +39,9 @@ test('share preview escapes user text, selects actual public media, rejects miss
   const image='https://res.cloudinary.com/test-cloud/image/upload/v1/preview.jpg';
   db.prepare("INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run('preview-media',id,'image','image/jpeg','preview.jpg',100,'',image,'clean',now());
   const post=createSocialPost(id,{caption:'Preview photo',hashtags:[],mentions:[],collaborators:[],mediaIds:['preview-media']});
-  function call(postId, kind = "social") {
+  function call(postId, kind = "social", query = {}) {
     const res={ status:200, body:'', set(){return this}, type(){return this}, send(body){this.body=body;return this}, sendStatus(code){this.status=code;return this} };
-    serveSharePreview({params:{kind,id:postId},query:{}},res);
+    serveSharePreview({params:{kind,id:postId},query},res);
     return res;
   }
   process.env.SHARE_PUBLIC_ORIGIN='https://api.gleenc.com';
@@ -63,7 +63,41 @@ test('share preview escapes user text, selects actual public media, rejects miss
   assert.equal(response.status,200);
   assert.match(response.body,/og:image/);
   assert.ok(response.body.includes(image));
+  assert.ok(response.body.includes('gleencexpo://social-detail?id='+post.id));
+  assert.ok(!response.body.includes('localhost:5173') && !response.body.includes('gleank.onrender.com'));
+  assert.ok(call(post.id,'social',{dev:'1'}).body.includes('gleencit-dev://social-detail?id='+post.id));
+  assert.ok(!response.body.includes('gleencit-dev://'));
+  assert.equal(shareContentTarget('product','product-1','post-1'),'gleencexpo://product?productId=product-1&postId=post-1');
+  assert.equal(shareContentTarget('product','product-1','bad&post=1'),'gleencexpo://product?productId=product-1');
+  assert.equal(shareContentTarget('social','https://evil.test'),null);
+  db.prepare("INSERT INTO stores(id,owner_id,slug,name,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)").run('share-store',id,'share-store','Share Store','active',now(),now());
+  db.prepare("INSERT INTO products(id,store_id,name,slug,category,description,price_kobo,stock,status,image_urls,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run('share-product','share-store','Example product','example-product','General','Example description',1000,1,'active',JSON.stringify([image]),now(),now());
+  db.prepare("INSERT INTO shared_posts(id,product_id,author_id,caption,active,created_at) VALUES(?,?,?,?,?,?)").run('share-product-post','share-product',id,'Example caption',1,now());
+  const product=call('share-product','product',{post:'share-product-post'});
+  assert.equal(product.status,200);
+  assert.ok(product.body.includes('gleencexpo://product?productId=share-product&amp;postId=share-product-post'));
+  assert.ok(product.body.includes('https://api.gleenc.com/share/product/share-product?post=share-product-post'));
+  assert.ok(product.body.includes(image));
+  assert.ok(!call('share-product','product',{post:'unknown'}).body.includes('postId=unknown'));
+  db.prepare("UPDATE shared_posts SET active=0 WHERE id=?").run('share-product-post');
+  assert.ok(!call('share-product','product',{post:'share-product-post'}).body.includes('postId=share-product-post'));
+  db.prepare("UPDATE products SET status='draft' WHERE id=?").run('share-product');
+  assert.equal(call('share-product','product').status,404);
+
+  delete process.env.SHARE_PUBLIC_ORIGIN;
+  assert.ok(call(post.id).body.includes('https://api.gleenc.com/share/social/'+post.id));
   assert.match(sharePreviewHtml({title:'"><script>',description:'<bad>',image:null,target:'https://example.test',preview:'https://example.test'}), /&lt;script&gt;/);
+
+  const {sharedRouter}=await import('../src/routes/shared/api.routes.js');
+  const landing=sharedRouter.stack.find(layer=>layer.route?.path==='/auth/verification-link').route.stack[0].handle;
+  function authPage(query={}) { const res={body:'',set(){return this},send(value){this.body=value;return this}}; landing({query:{token:'A'.repeat(43),...query}},res);return res.body; }
+  delete process.env.ENABLE_LEGACY_WEB_ACCOUNT_LINKS;
+  assert.match(authPage(),/gleencexpo:\/\/verify-email/);
+  assert.ok(!authPage().includes('localhost:5173'));
+  assert.match(authPage({dev:'1'}),/gleencit-dev:\/\/verify-email/);
+  process.env.ENABLE_LEGACY_WEB_ACCOUNT_LINKS='true';
+  assert.ok(authPage().includes('http://localhost:5173/verify-email'));
+  delete process.env.ENABLE_LEGACY_WEB_ACCOUNT_LINKS;
   assert.equal(call('missing').status,404);
   db.prepare('UPDATE shared_social_posts SET active=0 WHERE id=?').run(post.id);
   assert.equal(call(post.id).status,404);

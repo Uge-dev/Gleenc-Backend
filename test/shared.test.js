@@ -15,6 +15,7 @@ Object.assign(process.env, {
   JWT_SECRET: "shared-tests-secret-at-least-forty-eight-characters",
   AUTO_VERIFY_AUTH: "true",
   PAYMENT_PROVIDER: "local",
+  PAYSTACK_MODE: "test",
   EMAIL_PROVIDER: "",
   SMTP_HOST: "",
   BREVO_API_KEY: "",
@@ -181,7 +182,7 @@ test("profile, selling settings and scanned product media use one identity", asy
     category: "Kitchen",
     priceKobo: 500000,
     stock: 10,
-    mediaIds: [mediaId],
+    mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
     publication: "publish",
   });
   assert.equal(other.status, 403);
@@ -193,10 +194,16 @@ test("physical products remain available while digital listings disappear", asyn
     category: "Kitchen",
     priceKobo: 500000,
     stock: 20,
-    mediaIds: [mediaId],
+    mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
     publication: "publish",
-    returnDays: 0,
+    returnDays: 7,
   };
+  const tooShort = await api("seller", "post", "/products", { ...base, returnDays: 0 });
+  assert.equal(tooShort.status, 422);
+  assert.match(tooShort.body.message, /seven days/i);
+  const missingDisclosure = await api("seller", "post", "/products", { ...base, imageAiUse: [] });
+  assert.equal(missingDisclosure.status, 422);
+  assert.match(missingDisclosure.body.message, /AI disclosure/i);
   products.single = await expectOK(api("seller", "post", "/products", base));
   assert.equal(products.single.state, "published");
   products.menu = await expectOK(
@@ -345,7 +352,10 @@ test('approved delivery offer opens only that product and location for all buyer
   await expectOK(api('seller', 'post', '/offers/' + offer.id + '/answer', { decision: 'accept', deliveryFeeKobo: 2500 }));
   assert.equal(assertDeliveryCoverage(users.seller, { country: 'Nigeria', state: 'Oyo', city: 'Ibadan' }, products.single.id), 2500);
   const product = await expectOK(api('outsider', 'get', '/products/' + products.single.id));
-  assert(product.deliveryExtraAreas.some(area => area.state === 'Oyo' && area.city === 'Ibadan' && area.deliveryFeeKobo === 2500));
+  assert.deepEqual(product.deliveryExtraAreas.find(area => area.state === 'Oyo' && area.city === 'Ibadan'),
+    { country: 'Nigeria', state: 'Oyo', city: 'Ibadan', deliveryFeeKobo: 2500 });
+  assert.throws(() => assertDeliveryCoverage(users.seller, { country: 'Nigeria', state: 'Oyo', city: 'Ogbomoso' }, products.single.id), { status: 422 });
+  assert.throws(() => assertDeliveryCoverage(users.seller, { country: 'Nigeria', state: 'Oyo', city: 'Ibadan' }, products.menu.id), { status: 422 });
 });
 test('social schedule retries reuse the same post after the publish time', async () => {
   const input = { caption: 'Scheduled thought', publishAt: new Date(Date.now() + 3600000).toISOString(), clientRequestKey: 'social-schedule-123' };
@@ -484,7 +494,19 @@ test("each paid product group has a buyer-bound QR and only delivery confirmatio
     ),
   );
   await expectOK(api('seller', 'post', '/orders/' + order.id + '/packages/' + pkg.id + '/progress', { stage: 'arrived', destination: 'Buyer address' }));
-  await expectOK(api('seller', 'post', '/orders/' + order.id + '/packages/' + pkg.id + '/mark-delivered', { proofId: mediaId }));
+  const markDelivered = '/orders/' + order.id + '/packages/' + pkg.id + '/mark-delivered';
+  // A product listing image must not be accepted as delivery proof.
+  assert.equal((await api('seller', 'post', markDelivered, { proofId: mediaId })).status, 422);
+  const proof = await sharp({
+    create: { width: 16, height: 16, channels: 3, background: '#eeeeee' },
+  }).png().toBuffer();
+  const upload = await request(app)
+    .post("/api/v2/media")
+    .set("Authorization", "Bearer " + tokens.seller)
+    .field("kind", "evidence")
+    .attach("file", proof, "delivery-proof.png");
+  assert.equal(upload.status, 200, JSON.stringify(upload.body));
+  await expectOK(api('seller', 'post', markDelivered, { proofId: upload.body.data.id }));
   db.prepare('UPDATE shared_packages SET delivery_claimed_at=? WHERE id=?').run(new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(), pkg.id);
   flagUnconfirmedDeliveries();
   flagUnconfirmedDeliveries();
@@ -547,6 +569,9 @@ test("each paid product group has a buyer-bound QR and only delivery confirmatio
     400000,
   );
   assert.equal((await expectOK(api("seller", "get", "/wallet"))).heldKobo, 0);
+  const promoterWallet = await expectOK(api("promoter", "get", "/wallet"));
+  assert.equal(promoterWallet.availableKobo, 40000);
+  assert.equal(promoterWallet.heldKobo, 0);
   await expectOK(
     api("buyer", "post", "/lines/" + order.items[0].lineId + "/review", {
       rating: 5,
@@ -732,6 +757,7 @@ test("signed payment application verifies amounts and is idempotent", async () =
         reference: c.reference,
         status: "success",
         currency: "NGN",
+        domain: "test",
         amount: 1,
       }),
     /amount/,
@@ -740,12 +766,14 @@ test("signed payment application verifies amounts and is idempotent", async () =
     reference: c.reference,
     status: "success",
     currency: "NGN",
+    domain: "test",
     amount: c.amountKobo,
   });
   applyCharge({
     reference: c.reference,
     status: "success",
     currency: "NGN",
+    domain: "test",
     amount: c.amountKobo,
   });
   assert.equal(
@@ -766,10 +794,10 @@ test("variant stock and root stock prevent overselling and restore on cancellati
       category: "Kitchen",
       priceKobo: 100000,
       stock: 1,
-      mediaIds: [mediaId],
+      mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
       publication: "publish",
       variants: [{ id: "red", color: "Red", stock: 1 }],
-      returnDays: 0,
+      returnDays: 7,
     }),
   );
   const a = await expectOK(
@@ -825,7 +853,7 @@ test("catalogue price inheritance and scheduled publication preserve draft visib
       category: "Kitchen",
       priceKobo: 1,
       stock: 20,
-      mediaIds: [mediaId],
+      mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
       publication: "publish",
       catalogueId: cat.id,
     }),
@@ -849,7 +877,7 @@ test("catalogue price inheritance and scheduled publication preserve draft visib
       category: "Kitchen",
       priceKobo: 200000,
       stock: 2,
-      mediaIds: [mediaId],
+      mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
       publication: "schedule",
       publishAt: scheduleAt,
       clientDraftId: 'scheduled-bowl-123',
@@ -880,7 +908,7 @@ test("catalogue price inheritance and scheduled publication preserve draft visib
         category: "Kitchen",
         priceKobo: 1,
         stock: 1,
-        mediaIds: [mediaId],
+        mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }],
         publication: "schedule",
         publishAt: new Date(Date.now() - 60000).toISOString(),
       })
@@ -1003,12 +1031,14 @@ test("late successful payments are isolated for refund rather than creating unre
     reference: c.reference,
     status: "success",
     currency: "NGN",
+    domain: "test",
     amount: c.amountKobo,
   });
   applyCharge({
     reference: c.reference,
     status: "success",
     currency: "NGN",
+    domain: "test",
     amount: c.amountKobo,
   });
   assert.equal(
@@ -1119,6 +1149,9 @@ test("Google identity verifies pinned keys, nonce and audience without unsafe em
   }
 });
 test("deletion refuses accounts with unsettled balances and disables an eligible empty account", async () => {
+  // Explicitly seed the isolated test wallet so this deletion assertion does
+  // not depend on earlier product, order or refund tests succeeding.
+  walletChange(users.buyer,"available",100,"deletion-block-fixture");
   assert.equal(
     (
       await api("buyer", "post", "/me/deletion", {
@@ -1148,6 +1181,9 @@ test("deletion refuses accounts with unsettled balances and disables an eligible
 });
 
 test("withdrawal retries submit once, verify the beneficiary and ignore stale failure after success", async () => {
+  // Fund this withdrawal scenario independently in the temporary test DB.
+  // The delivery test separately verifies the real escrow-release ledger.
+  walletChange(users.promoter, "available", 20000, "withdrawal-retry-credit-fixture");
   const { env } = await import("../src/config/env.js");
   const { applyWithdrawal } = await import("../src/shared/payments.js");
   const provider = env.paymentProvider,
@@ -1184,6 +1220,7 @@ test("withdrawal retries submit once, verify the beneficiary and ignore stale fa
           status: "success",
           amount: 20000,
           currency: "NGN",
+          domain: "test",
           recipient: { recipient_code: "RCP_verified" },
         },
       }),
@@ -1226,6 +1263,7 @@ test("withdrawal retries submit once, verify the beneficiary and ignore stale fa
           status: "success",
           amount: 20000,
           currency: "NGN",
+          domain: "test",
           recipient: { recipient_code: "RCP_attacker" },
         }),
       /beneficiary/,
@@ -1237,6 +1275,7 @@ test("withdrawal retries submit once, verify the beneficiary and ignore stale fa
       status: "failed",
       amount: 20000,
       currency: "NGN",
+      domain: "test",
       recipient: { recipient_code: "RCP_verified" },
     });
     assert.equal(
@@ -1248,6 +1287,7 @@ test("withdrawal retries submit once, verify the beneficiary and ignore stale fa
       status: "reversed",
       amount: 20000,
       currency: "NGN",
+      domain: "test",
       recipient: { recipient_code: "RCP_verified" },
     });
     applyWithdrawal({
@@ -1255,6 +1295,7 @@ test("withdrawal retries submit once, verify the beneficiary and ignore stale fa
       status: "reversed",
       amount: 20000,
       currency: "NGN",
+      domain: "test",
       recipient: { recipient_code: "RCP_verified" },
     });
     assert.equal(
@@ -1305,6 +1346,7 @@ test("Paystack webhooks require a raw-body signature and fetch canonical provide
           reference: c.reference,
           status: "success",
           currency: "NGN",
+          domain: "test",
           amount: c.amountKobo,
         },
       }),
@@ -1422,7 +1464,7 @@ test('legacy admin review preserves schedules and prevents sellers reactivating 
   const adminId = db.prepare("SELECT id FROM users WHERE role='admin' LIMIT 1").get().id;
   const product = await expectOK(api('seller', 'post', '/products', {
     name: 'Moderated scheduled bowl', description: 'A product for scheduled publication', category: 'Kitchen',
-    priceKobo: 200000, stock: 5, mediaIds: [mediaId], publication: 'schedule',
+    priceKobo: 200000, stock: 5, mediaIds: [mediaId], imageAiUse: [{ mediaId, use: "none" }], publication: 'schedule',
     publishAt: new Date(Date.now() + 3600000).toISOString(),
   }));
   const auth = { user_id: adminId, role: 'admin' };

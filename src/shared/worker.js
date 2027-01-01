@@ -1,3 +1,5 @@
+import { pruneSecurityRateLimits } from "../lib/security-rate-limit-store.js";
+import { logOperationalError } from "../lib/operational-log.js";
 import { recordFinanceAttempt } from './finance.js';
 import { expireGoogleFlows } from './google-flow.js';
 import { db, transaction } from "../db/database.js";
@@ -12,6 +14,7 @@ import { sendPushJobs } from "./push.js";
 import { sendWhatsAppDeliveryJobs } from "./whatsapp-delivery.js";
 import { cleanupExpiredStories, publishDueSocialPosts } from "./community.js";
 export async function runSharedJobs() {
+  try { pruneSecurityRateLimits(db); } catch (error) { logOperationalError("security-counter-cleanup", error); }
   expireGoogleFlows();
   db.prepare("DELETE FROM shared_deletion_challenges WHERE expires_at<=? AND window_at<=?").run(now(),new Date(Date.now()-3600_000).toISOString());
   await cleanupExpiredStories();
@@ -19,7 +22,7 @@ export async function runSharedJobs() {
   releaseEligible();
   const expired = db
     .prepare(
-      "SELECT id,buyer_id,status FROM shared_checkouts WHERE expires_at<=? AND status IN ('ready','failed','initializing','pending') ORDER BY expires_at LIMIT 100",
+      "SELECT id,buyer_id,status FROM shared_checkouts WHERE expires_at<=? AND status IN ('ready','failed','initializing','pending') AND NOT EXISTS(SELECT 1 FROM shared_payment_incidents i WHERE i.reference=shared_checkouts.reference AND i.kind IN ('charge_reversed','charge_disputed')) ORDER BY expires_at LIMIT 100",
     )
     .all(now());
   for (const c of expired) {
@@ -61,7 +64,7 @@ export async function runSharedJobs() {
   }
   for (const r of db
     .prepare(
-      "SELECT id,user_id FROM shared_topups WHERE status IN ('pending','initializing') ORDER BY created_at LIMIT 30",
+      "SELECT id,user_id FROM shared_topups WHERE status IN ('pending','initializing') AND NOT EXISTS(SELECT 1 FROM shared_payment_incidents i WHERE i.reference=shared_topups.reference AND i.kind IN ('charge_reversed','charge_disputed')) ORDER BY created_at LIMIT 30",
     )
     .all()) {
     try {
@@ -98,9 +101,9 @@ export function startSharedWorker() {
     timer;
   const publish = () => {
     if (stopped) return;
-    try { publishDue(); } catch (error) { console.error('Scheduled products failed:', error); }
-    try { publishDueSocialPosts(); } catch (error) { console.error('Scheduled social posts failed:', error); }
-    try { flagUnconfirmedDeliveries(); } catch (error) { console.error('Delivery review check failed:', error); }
+    try { publishDue(); } catch (error) { logOperationalError("scheduled-products", error); }
+    try { publishDueSocialPosts(); } catch (error) { logOperationalError("scheduled-social-posts", error); }
+    try { flagUnconfirmedDeliveries(); } catch (error) { logOperationalError("delivery-review", error); }
   };
   const publishTimer = setInterval(publish, 15000);
   publishTimer.unref();
@@ -110,7 +113,7 @@ export function startSharedWorker() {
     try {
       await runSharedJobs();
     } catch (error) {
-      console.error("Shared jobs failed:", error.message);
+      logOperationalError("shared-jobs", error);
     } finally {
       if (!stopped) {
         timer = setTimeout(tick, 60000);

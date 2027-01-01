@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { assertListingTier } from './verification.js';
 import { z } from "zod";
 import { env } from "../config/env.js";
@@ -206,7 +207,10 @@ export function publicProduct(row) {
     media,
     posterUrl: poster,
     deliveryCoverage: deliveryCoverage(row.owner_id),
-    deliveryExtraAreas: db.prepare('SELECT country,state,city,delivery_fee_kobo AS deliveryFeeKobo FROM shared_product_delivery_areas WHERE product_id=? ORDER BY country,state,city').all(row.id),
+    // Keep the API field name and numeric money type identical on SQLite and
+    // PostgreSQL (unquoted aliases are folded, and BIGINT may be a string).
+    deliveryExtraAreas: db.prepare('SELECT country,state,city,delivery_fee_kobo FROM shared_product_delivery_areas WHERE product_id=? ORDER BY country,state,city').all(row.id)
+      .map(({ country, state, city, delivery_fee_kobo }) => ({ country, state, city, deliveryFeeKobo: Number(delivery_fee_kobo) })),
   };
 }
 export function saveProduct(userId, productId, body) {
@@ -450,7 +454,7 @@ export function publishDue() {
         db.prepare("UPDATE shared_posts SET active=1,created_at=? WHERE product_id=? AND original_id IS NULL").run(now(), productId);
         published++;
       });
-    } catch (error) { console.error('Scheduled product failed:', productId, error); }
+    } catch (error) { logOperationalError("scheduled-product-failed", error); }
   }
   return published;
 }

@@ -1,4 +1,6 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import fs from "node:fs/promises";
+import { localMediaFile } from "./media-file-storage.js";
 import { storyReplyPreview } from "./story-preview.js";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
@@ -8,11 +10,11 @@ import { ownedMedia } from "./media.js";
 import { person } from "./social.js";
 import { directConversation, sendChat } from "./chat.js";
 import { assertSafeText } from "./content-policy.js";
-import { deleteCloudinaryAsset, extractCloudinaryPublicId } from "../services/cloudinary.service.js";
+import { activeAccount, blockedBetween, storyVisible, socialVisible } from "./community-visibility.js";
 
 const AUDIENCES = new Set(["everyone", "followers", "followers_contacts", "contacts", "close_friends"]);
 const storyExpiry = () => new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-const mediaRows = (ids, ownerId) => ids.map((mediaId) => db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id=? AND scan_status='clean' AND kind IN ('image','video')").get(mediaId, ownerId)).filter(Boolean);
+const mediaRows = (ids, ownerId) => ids.map((mediaId) => db.prepare("SELECT * FROM shared_media WHERE id=? AND owner_id=? AND scan_status='clean' AND kind IN ('image','video') AND access_scope NOT IN ('story','legacy_story')").get(mediaId, ownerId)).filter(Boolean);
 const storySettings = (userId) => {
   const row = db.prepare("SELECT audience,allow_reshare FROM shared_story_settings WHERE user_id=?").get(userId);
   const privacy = db.prepare("SELECT close_friends_json,hidden_users_json FROM shared_story_privacy WHERE user_id=?").get(userId);
@@ -29,18 +31,13 @@ export function inviteCollaborator(userId, targetId) {
   return { invited: true };
 }
 const contact = (viewerId, targetId) => !!db.prepare("SELECT 1 FROM shared_contacts a JOIN shared_contacts b ON b.owner_id=a.contact_id AND b.contact_id=a.owner_id JOIN users v ON v.id=a.owner_id JOIN users t ON t.id=a.contact_id WHERE a.owner_id=? AND a.contact_id=? AND v.phone_verified=1 AND t.phone_verified=1").get(viewerId, targetId);
-const storyAllowed = (viewerId, ownerId, audience) => {
-  if (viewerId === ownerId) return true;
-  const settings = storySettings(ownerId);
-  if (settings.hiddenUsers.includes(viewerId)) return false;
-  return audience === "everyone" || (audience === "followers" && follows(viewerId, ownerId)) || (audience === "contacts" && contact(viewerId, ownerId)) || (audience === "followers_contacts" && (follows(viewerId, ownerId) || contact(viewerId, ownerId))) || (audience === "close_friends" && settings.closeFriends.includes(viewerId));
-};
+
 
 function storyView(row, viewerId) {
   const owner = person(row.owner_id, viewerId);
   const media = db.prepare("SELECT id,kind,mime_type,public_url FROM shared_media WHERE id=? AND scan_status='clean'").get(row.media_id);
   return {
-    id: row.id, owner, media: media ? { id: media.id, kind: media.kind, url: media.public_url || `/api/v2/media/${media.id}/public` } : null,
+    id: row.id, owner, media: media ? { id: media.id, kind: media.kind, url: `/api/v2/stories/${row.id}/media` } : null,
     caption: row.caption, audience: row.audience, allowReshare: !!row.allow_reshare, createdAt: row.created_at, expiresAt: row.expires_at,
     isReshare: !!row.reshared_from_id, originalStoryId: row.reshared_from_id || null,
     liked: !!db.prepare("SELECT 1 FROM shared_story_likes WHERE story_id=? AND user_id=?").get(row.id, viewerId),
@@ -76,7 +73,7 @@ export function listStories(viewerId, query = {}) {
     exhausted = batch.length < 100;
     for (const row of batch) {
       offset++;
-      if ((!query.ownerId || row.owner_id === query.ownerId) && storyAllowed(viewerId, row.owner_id, row.audience)) {
+      if ((!query.ownerId || row.owner_id === query.ownerId) && storyVisible(viewerId, row)) {
         const owner = search ? person(row.owner_id, viewerId) : null;
         if (!search || `${owner?.name || ''} ${owner?.username || ''}`.toLocaleLowerCase().includes(search)) visible.push(row);
       }
@@ -88,13 +85,23 @@ export function listStories(viewerId, query = {}) {
 
 export function getStory(viewerId, storyId) {
   const row = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1 AND expires_at>?").get(storyId, now());
-  if (!row || !storyAllowed(viewerId, row.owner_id, row.audience)) throw new HttpError(404, 'Story not found.');
+  if (!row || !storyVisible(viewerId, row)) throw new HttpError(404, 'Story not found.');
   return storyView(row, viewerId);
+}
+
+// Re-check the complete current story audience for every byte request,
+// including range requests; a stale feed response is not authorization.
+export function storyMedia(viewerId, storyId) {
+  const story = db.prepare("SELECT * FROM shared_stories WHERE id=?").get(storyId);
+  if (!viewerId || !activeAccount(viewerId) || !story || !storyVisible(viewerId,story)) throw new HttpError(404,'Story media unavailable.');
+  const media = db.prepare("SELECT m.* FROM shared_media m JOIN users u ON u.id=m.owner_id WHERE m.id=? AND m.scan_status='clean' AND u.is_active=1 AND m.kind IN ('image','video')").get(story.media_id);
+  if (!media) throw new HttpError(404,'Story media unavailable.');
+  return media;
 }
 
 export function viewStory(viewerId, storyId) {
   const story = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1 AND expires_at>?").get(storyId, now());
-  if (!story || !storyAllowed(viewerId, story.owner_id, story.audience)) throw new HttpError(404, 'Story not found.');
+  if (!story || !storyVisible(viewerId, story)) throw new HttpError(404, 'Story not found.');
   if (viewerId !== story.owner_id) db.prepare("INSERT INTO shared_story_views(story_id,user_id,created_at) VALUES(?,?,?) ON CONFLICT(story_id,user_id) DO NOTHING").run(storyId, viewerId, now());
   return { views: Number(db.prepare("SELECT COUNT(*) AS count FROM shared_story_views WHERE story_id=?").get(storyId).count) };
 }
@@ -122,17 +129,19 @@ export function createStory(userId, raw) {
   assertTerms(userId);
   const input = z.object({ mediaId: z.string().min(1).max(140), caption: z.string().trim().max(500).default(""), audience: z.enum(["everyone", "followers", "followers_contacts", "contacts", "close_friends"]).optional(), allowReshare: z.boolean().optional() }).strict().parse(raw);
   assertSafeText(input.caption, "Story text");
-  const media = ownedMedia(userId, [input.mediaId], ["image", "video"])[0];
-  if (!media) throw new HttpError(422, "Choose a story image or video.");
-  const defaults = storySettings(userId);
-  const storyId = id("story");
-  db.prepare("INSERT INTO shared_stories(id,owner_id,media_id,caption,audience,allow_reshare,reshared_from_id,expires_at,active,created_at) VALUES(?,?,?,?,?,?,NULL,?,1,?)").run(storyId, userId, media.id, input.caption, input.audience || defaults.audience, (input.allowReshare ?? defaults.allowReshare) ? 1 : 0, storyExpiry(), now());
-  return storyView(db.prepare("SELECT * FROM shared_stories WHERE id=?").get(storyId), userId);
+  return transaction(()=>{
+    db.prepare("UPDATE shared_media SET bytes=bytes WHERE id=? AND owner_id=?").run(input.mediaId,userId);
+    const media = ownedMedia(userId, [input.mediaId], ["image", "video"], {story:true})[0];
+    const defaults = storySettings(userId);
+    const storyId = id("story");
+    db.prepare("INSERT INTO shared_stories(id,owner_id,media_id,caption,audience,allow_reshare,reshared_from_id,expires_at,active,created_at) VALUES(?,?,?,?,?,?,NULL,?,1,?)").run(storyId, userId, media.id, input.caption, input.audience || defaults.audience, (input.allowReshare ?? defaults.allowReshare) ? 1 : 0, storyExpiry(), now());
+    return storyView(db.prepare("SELECT * FROM shared_stories WHERE id=?").get(storyId), userId);
+  });
 }
 
 export function likeStory(userId, storyId, active = true) {
   const story = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1 AND expires_at>?").get(storyId, now());
-  if (!story || !storyAllowed(userId, story.owner_id, story.audience)) throw new HttpError(404, "Story not found.");
+  if (!story || !storyVisible(userId, story)) throw new HttpError(404, "Story not found.");
   if (active) {
     db.prepare("INSERT INTO shared_story_likes(story_id,user_id,created_at) VALUES(?,?,?) ON CONFLICT(story_id,user_id) DO NOTHING").run(storyId, userId, now());
     if (story.owner_id !== userId) notify(story.owner_id, "story_like", storyId, userId, { storyId });
@@ -142,29 +151,29 @@ export function likeStory(userId, storyId, active = true) {
 
 export async function replyToStory(userId, storyId, body, requestKey) {
   const story = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1 AND expires_at>?").get(storyId, now());
-  if (!story || !storyAllowed(userId, story.owner_id, story.audience)) throw new HttpError(404, "Story not found.");
+  if (!story || !storyVisible(userId, story)) throw new HttpError(404, "Story not found.");
   assertSafeText(body, "Story reply");
   const conversation = directConversation(userId, story.owner_id);
   const message = sendChat(userId, conversation.id, { body, storyId }, requestKey);
   const media = db.prepare("SELECT id,kind,bytes,private_path,public_url FROM shared_media WHERE id=? AND scan_status='clean'").get(story.media_id);
   let previewDataUrl = null;
   try { previewDataUrl = await storyReplyPreview(media); } catch { /* A missing thumbnail must not prevent the reply. */ }
-  const context = { kind: "story", storyId, caption: story.caption || "", mediaKind: media?.kind || "", previewDataUrl, expiresAt: story.expires_at };
-  db.prepare("UPDATE messages SET context_snapshot=? WHERE id=? AND conversation_id=?").run(json(context), message.id, conversation.id);
+  const context = { kind: "story", storyId, caption: story.caption || "", mediaKind: media?.kind || "", previewDataUrl, previewUrl: media?.kind==="image" ? `/api/v2/stories/${story.id}/media` : null, expiresAt: story.expires_at };
+  db.prepare("UPDATE messages SET context_snapshot=? WHERE id=? AND conversation_id=?").run(json({...context,caption:"",previewDataUrl:null}), message.id, conversation.id);
   return { ...message, context };
 }
 
 export function reshareStory(userId, storyId, raw = {}) {
   assertTerms(userId);
   const original = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1 AND expires_at>?").get(storyId, now());
-  if (!original || !storyAllowed(userId, original.owner_id, original.audience)) throw new HttpError(404, "Story not found.");
+  if (!original || !storyVisible(userId, original)) throw new HttpError(404, "Story not found.");
   if (!original.allow_reshare) throw new HttpError(403, "This story cannot be reshared.");
   if (original.owner_id === userId) throw new HttpError(422, "You cannot reshare your own story.");
   if (db.prepare("SELECT 1 FROM shared_stories WHERE owner_id=? AND reshared_from_id=? LIMIT 1").get(userId, original.id)) throw new HttpError(409, "You already reshared this story.");
   const input = z.object({ caption: z.string().trim().max(500).default("") }).strict().parse(raw);
   assertSafeText(input.caption, "Story text");
   const storyIdNew = id("story");
-  db.prepare("INSERT INTO shared_stories(id,owner_id,media_id,caption,audience,allow_reshare,reshared_from_id,expires_at,active,created_at) VALUES(?,?,?,?,?,?,?, ?,1,?)").run(storyIdNew, userId, original.media_id, input.caption, storySettings(userId).audience, storySettings(userId).allowReshare ? 1 : 0, original.id, storyExpiry(), now());
+  db.prepare("INSERT INTO shared_stories(id,owner_id,media_id,caption,audience,allow_reshare,reshared_from_id,expires_at,active,created_at) VALUES(?,?,?,?,?,?,?, ?,1,?)").run(storyIdNew, userId, original.media_id, input.caption, storySettings(userId).audience, storySettings(userId).allowReshare ? 1 : 0, original.id, new Date(Math.min(Date.parse(storyExpiry()),Date.parse(original.expires_at))).toISOString(), now());
   notify(original.owner_id, "story_reshare", original.id, userId, { storyId: storyIdNew });
   return storyView(db.prepare("SELECT * FROM shared_stories WHERE id=?").get(storyIdNew), userId);
 }
@@ -209,8 +218,8 @@ function socialPostView(row, viewerId) {
 function activeSocialPost(viewerId, postId) {
   const row = db.prepare("SELECT p.* FROM shared_social_posts p JOIN users u ON u.id=p.author_id WHERE p.id=? AND p.active=1 AND u.is_active=1").get(postId);
   if (!row) throw new HttpError(404, "Post not found.");
-  if (row.reposted_from_id && !db.prepare("SELECT 1 FROM shared_social_posts p JOIN users u ON u.id=p.author_id WHERE p.id=? AND p.active=1 AND u.is_active=1").get(row.reposted_from_id)) throw new HttpError(404, 'Post not found.');
   assertUnblocked(viewerId, row.author_id);
+  if (!socialVisible(viewerId,row)) throw new HttpError(404, "Post not found.");
   return row;
 }
 
@@ -246,7 +255,7 @@ export function editSocialComment(viewerId, postId, commentId, raw) {
 export function socialComments(viewerId, postId, query = {}) {
   const post = activeSocialPost(viewerId, postId), p = page(query);
   const comments = db.prepare("SELECT * FROM shared_social_comments WHERE post_id=? ORDER BY created_at ASC,id ASC LIMIT ? OFFSET ?").all(postId, p.limit + 1, p.offset);
-  return { comments: comments.slice(0, p.limit).map(row => socialCommentView(row, viewerId, post.author_id)), nextOffset: comments.length > p.limit ? p.offset + p.limit : null };
+  return { comments: comments.slice(0, p.limit).filter(row => activeAccount(row.user_id) && !blockedBetween(viewerId,row.user_id)).map(row => socialCommentView(row, viewerId, post.author_id)), nextOffset: comments.length > p.limit ? p.offset + p.limit : null };
 }
 
 export function addSocialComment(viewerId, postId, raw) {
@@ -257,7 +266,7 @@ export function addSocialComment(viewerId, postId, raw) {
   let parent = null;
   if (input.parentId) {
     parent = db.prepare("SELECT * FROM shared_social_comments WHERE id=? AND post_id=? AND deleted_at IS NULL").get(input.parentId, postId);
-    if (!parent) throw new HttpError(404, "Comment not found.");
+    if (!parent || !activeAccount(parent.user_id) || blockedBetween(viewerId,parent.user_id)) throw new HttpError(404, "Comment not found.");
   }
   const key = id("socialcomment");
   db.prepare("INSERT INTO shared_social_comments(id,post_id,user_id,parent_id,body,created_at) VALUES(?,?,?,?,?,?)").run(key, postId, viewerId, parent?.id || null, input.body, now());
@@ -268,8 +277,8 @@ export function addSocialComment(viewerId, postId, raw) {
 
 export function likeSocialComment(viewerId, postId, commentId, active = true) {
   activeSocialPost(viewerId, postId);
-  const row = db.prepare("SELECT id FROM shared_social_comments WHERE id=? AND post_id=? AND deleted_at IS NULL").get(commentId, postId);
-  if (!row) throw new HttpError(404, "Comment not found.");
+  const row = db.prepare("SELECT id,user_id FROM shared_social_comments WHERE id=? AND post_id=? AND deleted_at IS NULL").get(commentId, postId);
+  if (!row || !activeAccount(row.user_id) || blockedBetween(viewerId,row.user_id)) throw new HttpError(404, "Comment not found.");
   if (active) db.prepare("INSERT INTO shared_social_comment_likes(comment_id,user_id,created_at) VALUES(?,?,?) ON CONFLICT(comment_id,user_id) DO NOTHING").run(commentId, viewerId, now());
   else db.prepare("DELETE FROM shared_social_comment_likes WHERE comment_id=? AND user_id=?").run(commentId, viewerId);
   return { liked: active };
@@ -349,7 +358,7 @@ export function publishDueSocialPosts() {
     if (!changed) return;
     for (const targetId of [...new Set(parse(row.mentions_json, []))]) if (targetId !== row.author_id) notify(targetId, 'mention', row.post_id, row.author_id, { postId: row.post_id });
     for (const targetId of [...new Set(parse(row.collaborators_json, []))]) if (targetId !== row.author_id) notify(targetId, 'collaboration', row.post_id, row.author_id, { postId: row.post_id });
-  }); } catch (error) { console.error('Scheduled social post failed:', row.post_id, error); }
+  }); } catch (error) { logOperationalError("scheduled-social-post-failed", error); }
   return due.length;
 }
 
@@ -382,7 +391,7 @@ export function socialFeed(viewerId, query = {}) {
       if (!profileId && filter === "hashtags" && !parse(row.hashtags_json, []).length) continue;
       if (row.reposted_from_id && !db.prepare("SELECT 1 FROM shared_social_posts p JOIN users u ON u.id=p.author_id WHERE p.id=? AND p.active=1 AND u.is_active=1").get(row.reposted_from_id)) continue;
       if (needle && !`${row.caption} ${row.quote_text || ''} ${row.hashtags_json}`.toLowerCase().includes(needle) && !matchingPeople.has(row.author_id) && !parse(row.mentions_json, []).some(id => matchingPeople.has(id)) && !parse(row.collaborators_json, []).some(id => matchingPeople.has(id))) continue;
-      try { assertUnblocked(viewerId, row.author_id); visible.push(row); } catch { /* Hidden account. */ }
+      if (socialVisible(viewerId,row)) visible.push(row);
       if (visible.length >= p.limit) break;
     }
   }
@@ -408,17 +417,14 @@ export function socialFeed(viewerId, query = {}) {
 }
 
 export function likeSocialPost(userId, postId, active = true) {
-  const post = db.prepare("SELECT p.* FROM shared_social_posts p JOIN users u ON u.id=p.author_id WHERE p.id=? AND p.active=1 AND u.is_active=1").get(postId);
-  if (!post) throw new HttpError(404, "Post not found.");
+  activeSocialPost(userId, postId);
   if (active) db.prepare("INSERT INTO shared_social_likes(post_id,user_id,created_at) VALUES(?,?,?) ON CONFLICT(post_id,user_id) DO NOTHING").run(postId, userId, now());
   else db.prepare("DELETE FROM shared_social_likes WHERE post_id=? AND user_id=?").run(postId, userId);
   return { liked: active };
 }
 
 export function saveSocialPost(userId, postId, active = true) {
-  const post = db.prepare('SELECT author_id FROM shared_social_posts WHERE id=? AND active=1').get(postId);
-  if (!post) throw new HttpError(404, 'Post not found.');
-  assertUnblocked(userId, post.author_id);
+  activeSocialPost(userId, postId);
   if (active) db.prepare('INSERT INTO shared_social_saved(post_id,user_id,created_at) VALUES(?,?,?) ON CONFLICT(post_id,user_id) DO NOTHING').run(postId,userId,now());
   else db.prepare('DELETE FROM shared_social_saved WHERE post_id=? AND user_id=?').run(postId,userId);
   return { saved: active };
@@ -427,7 +433,7 @@ export function saveSocialPost(userId, postId, active = true) {
 export function savedSocialPosts(userId, query = {}) {
   const p = page(query);
   const rows = db.prepare('SELECT s.* FROM shared_social_saved x JOIN shared_social_posts s ON s.id=x.post_id WHERE x.user_id=? AND s.active=1 ORDER BY x.created_at DESC LIMIT ? OFFSET ?').all(userId,p.limit,p.offset);
-  return { posts: rows.filter(row => { try { assertUnblocked(userId,row.author_id); return true; } catch { return false; } }).map(row => socialPostView(row,userId)), nextOffset: rows.length === p.limit ? p.offset+p.limit : null };
+  return { posts: rows.filter(row => socialVisible(userId,row)).map(row => socialPostView(row,userId)), nextOffset: rows.length === p.limit ? p.offset+p.limit : null };
 }
 
 export function deleteSocialPost(userId, postId) {
@@ -443,23 +449,37 @@ export async function cleanupExpiredStories() {
     db.prepare("DELETE FROM shared_story_likes WHERE story_id=?").run(row.id);
     db.prepare("DELETE FROM shared_story_views WHERE story_id=?").run(row.id);
   }
-  for (const mediaId of new Set(expired.map(row => row.media_id))) {
-    // Reshares use the original media but keep their own 24-hour expiry.
+  // New messages contain no stored image bytes. Scrub historical data URLs in
+  // bounded batches; the authenticated read path already redacts every one.
+  const messages = db.prepare("SELECT id,context_snapshot FROM messages WHERE context_type='story' AND context_snapshot LIKE '%data:image/%' LIMIT 200").all();
+  for (const message of messages) {
+    const context = parse(message.context_snapshot,{});
+    db.prepare("UPDATE messages SET context_snapshot=? WHERE id=?").run(json({...context,caption:'',previewDataUrl:null}),message.id);
+  }
+  const orphanIds=db.prepare("SELECT m.id FROM shared_media m WHERE m.access_scope='story' AND (m.scan_status='clean' OR m.private_path<>'') AND m.created_at<=? AND NOT EXISTS (SELECT 1 FROM shared_stories s WHERE s.media_id=m.id) LIMIT 50").all(new Date(Date.now()-86400000).toISOString()).map(row=>row.id);
+  for (const mediaId of new Set([...expired.map(row => row.media_id),...orphanIds])) {
     if (db.prepare("SELECT 1 FROM shared_stories WHERE media_id=? AND expires_at>? LIMIT 1").get(mediaId, now())) continue;
-    const media = db.prepare("SELECT private_path,public_url,kind FROM shared_media WHERE id=?").get(mediaId);
-    const inSocial = db.prepare("SELECT media_ids_json FROM shared_social_posts WHERE active=1").all().some(row => parse(row.media_ids_json, []).includes(mediaId));
-    const inProduct = db.prepare("SELECT data_json FROM shared_products WHERE state!='archived'").all().some(row => row.data_json?.includes('"' + mediaId + '"'));
-    if (media && !inSocial && !inProduct) {
+    const media = db.prepare("SELECT * FROM shared_media WHERE id=?").get(mediaId);
+    // Legacy CDN assets may also be used by a listing or external link. Keep
+    // them until the reference inventory has been reviewed.
+    if (media?.access_scope === 'story') {
+      const retired=transaction(()=>{
+        db.prepare('UPDATE shared_media SET bytes=bytes WHERE id=?').run(mediaId);
+        if(db.prepare("SELECT 1 FROM shared_stories WHERE media_id=? AND expires_at>? LIMIT 1").get(mediaId,now()))return false;
+        db.prepare("UPDATE shared_media SET scan_status='expired' WHERE id=?").run(mediaId);
+        db.prepare("DELETE FROM shared_media_payloads WHERE media_id=?").run(mediaId);
+        return true;
+      });
+      if(!retired)continue;
       try {
-        await deleteCloudinaryAsset(extractCloudinaryPublicId(media.public_url), media.kind === "video" ? "video" : "image");
-        if (media.private_path) await fs.rm(media.private_path, { force: true });
-      } catch (error) { console.error("Story media cleanup will retry:", error); continue; }
+        const file=await localMediaFile(media);
+        if(file)await fs.rm(file,{force:true});
+      } catch(error) { logOperationalError("story-media-cleanup-failed", error);continue; }
+      db.prepare("UPDATE shared_media SET private_path='',public_url='' WHERE id=?").run(mediaId);
     }
-    // Delete children before the story they reshare so the foreign key holds.
     let removed;
     do {
       removed = db.prepare("DELETE FROM shared_stories WHERE media_id=? AND expires_at<=? AND NOT EXISTS (SELECT 1 FROM shared_stories child WHERE child.reshared_from_id=shared_stories.id)").run(mediaId, now()).changes;
     } while (removed);
-    if (!inSocial && !inProduct && !db.prepare("SELECT 1 FROM shared_stories WHERE media_id=? LIMIT 1").get(mediaId)) db.prepare("DELETE FROM shared_media WHERE id=?").run(mediaId);
   }
 }

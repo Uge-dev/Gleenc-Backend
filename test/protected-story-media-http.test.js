@@ -1,0 +1,48 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import request from 'supertest';
+import sharp from 'sharp';
+import {randomBytes} from 'node:crypto';
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'gleenc-story-http-'));
+Object.assign(process.env,{NODE_ENV:'test',DATABASE_PROVIDER:'sqlite',DATABASE_URL:'',DATABASE_PATH:path.join(dir,'data.sqlite'),UPLOADS_PATH:path.join(dir,'uploads'),SHARED_PRIVATE_STORAGE_PATH:path.join(dir,'private'),SHARED_PRIVATE_STORAGE:'database',SHARED_MEDIA_ENCRYPTION_KEY:randomBytes(32).toString('hex'),JWT_SECRET:'isolated-story-http-test-123456789012345678901234',PAYMENT_PROVIDER:'local',FRONTEND_URL:'http://localhost:5173',STORAGE_PROVIDER:'local',AUTO_VERIFY_AUTH:'true'});
+delete process.env.MEDIA_SECURITY_MODE;
+const {app}=await import('../src/app.js');
+const {db}=await import('../src/db/database.js');
+const {TERMS_VERSION}=await import('../src/shared/core.js');
+const call=(token,method,route)=>{const r=request(app)[method]('/api/v2'+route);return token?r.set('Authorization','Bearer '+token):r;};
+async function register(name,index){
+  const r=await call(null,'post','/auth/register').send({name,email:name+'@story.test',phone:'+23480123450'+index,password:'StoryTest123!',client:'mobile'});
+  assert.equal(r.status,200,JSON.stringify(r.body));
+  const token=r.body.data.session.accessToken;
+  assert.equal((await call(token,'post','/me/terms').send({version:TERMS_VERSION})).status,200);
+  return {token,id:r.body.data.user.id};
+}
+const read=(response,cb)=>{const chunks=[];response.on('data',x=>chunks.push(x));response.on('end',()=>cb(null,Buffer.concat(chunks)));};
+test('HTTP story media forbids anonymous, outsider, alternate public/private path and stale range access',async()=>{
+  const owner=await register('owner',81),friend=await register('friend',82),outsider=await register('outside',83);
+  db.prepare('INSERT INTO shared_follows(user_id,target_id,created_at) VALUES(?,?,?)').run(friend.id,owner.id,new Date().toISOString());
+  const buffer=await sharp({create:{width:40,height:40,channels:3,background:'#ff5500'}}).jpeg().toBuffer();
+  const uploaded=await call(owner.token,'post','/media').field('kind','image').field('scope','story').attach('file',buffer,'story.jpg');
+  assert.equal(uploaded.status,200,JSON.stringify(uploaded.body));
+  const mediaId=uploaded.body.data.id;assert.equal(uploaded.body.data.url,null);
+  assert.equal((await call(null,'get','/media/'+mediaId+'/public')).status,404);
+  assert.equal((await call(owner.token,'get','/media/'+mediaId+'/private')).status,404);
+  const story=await call(owner.token,'post','/stories').send({mediaId,caption:'Friends',audience:'followers'});
+  assert.equal(story.status,200,JSON.stringify(story.body));
+  const route='/stories/'+story.body.data.id+'/media';
+  assert.equal(story.body.data.media.url,'/api/v2'+route);
+  assert.equal((await call(null,'get',route)).status,401);
+  assert.equal((await call(outsider.token,'get',route)).status,404);
+  const full=await call(friend.token,'get',route).buffer(true).parse(read);
+  assert.equal(full.status,200);assert.match(full.headers['cache-control'],/private, no-store/);assert.equal(full.headers.location,undefined);
+  assert.equal((await sharp(full.body).metadata()).format,'webp');
+  const range=await call(friend.token,'get',route).set('Range','bytes=0-7').buffer(true).parse(read);
+  assert.equal(range.status,206);assert.deepEqual(range.body,full.body.subarray(0,8));
+  db.prepare('DELETE FROM shared_follows WHERE user_id=? AND target_id=?').run(friend.id,owner.id);
+  assert.equal((await call(friend.token,'get',route).set('Range','bytes=8-15')).status,404);
+  db.prepare('UPDATE shared_stories SET active=0 WHERE id=?').run(story.body.data.id);
+  assert.equal((await call(owner.token,'get',route)).status,404);
+});

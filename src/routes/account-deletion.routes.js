@@ -1,5 +1,5 @@
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { assertDeletionOrigin, deletionOrigin, issueDeletionLink, confirmDeletionLink } from '../shared/account-deletion-challenge.js';
 import { HttpError } from '../lib/http-error.js';
@@ -18,7 +18,7 @@ accountDeletionRouter.use((req,res,next)=>{
   if (!deletionOrigin()) return respond(res,503,'Temporarily unavailable','<p>Please contact GleencIt support or try again later.</p>');
   next();
 });
-const limiter = rateLimit({windowMs:15*60_000,limit:10,standardHeaders:'draft-8',legacyHeaders:false,handler:(_req,res)=>respond(res,429,'Please wait','<p>Too many requests. Try again in 15 minutes.</p>')});
+const limiter = persistentRateLimit('account-deletion', {windowMs:15*60_000,limit:10,standardHeaders:'draft-8',legacyHeaders:false,handler:(_req,res)=>respond(res,429,'Please wait','<p>Too many requests. Try again in 15 minutes.</p>')});
 const sameOrigin = (req,res,next)=>{try{assertDeletionOrigin(req.get('origin'));next();}catch{respond(res,403,'Request refused','<p>Use the official account deletion page.</p>');}};
 accountDeletionRouter.get('/',(_req,res)=>res.type('html').send(deletionPageHtml()));
 accountDeletionRouter.get('/confirm',(req,res)=>{

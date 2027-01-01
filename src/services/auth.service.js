@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { accountEvent } from "../shared/account-events.js";
 import { assertRegistrationEmail } from "../lib/registration-email.js";
 import { requestEmailCode } from "./email-code.service.js";
@@ -129,10 +130,7 @@ async function deliverAuthEmail(label, send, options = {}) {
   try {
     return await send();
   } catch (error) {
-    console.error(
-      `[auth-email:${label}]`,
-      error instanceof Error ? error.message : error,
-    );
+    logOperationalError("auth-email-failed", error);
 
     if (options.required) {
       throw new HttpError(

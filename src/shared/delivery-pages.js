@@ -1,3 +1,4 @@
+import { adminMfaRequired } from '../lib/admin-mfa.js';
 const esc = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export function deliveryPage(res, title, body, status = 200) {
   res.status(status).set({
@@ -32,5 +33,5 @@ export function deliveryPageError(res, error, back = '/api/v2/delivery-admin/log
   return deliveryPage(res, 'Could not complete request', `<section><p>${esc(message)}</p><a href="${esc(back)}">Go back</a></section>`, status >= 400 && status <= 599 ? status : 500);
 }
 export function deliveryAdminLoginPage(res) {
-  return deliveryPage(res,'Gleenc staff sign-in',`<form class="card" action="/api/admin/login" method="post"><input type="hidden" name="returnTo" value="delivery-followups"><label>Admin email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><button type="submit">Sign in</button></form>`);
+  return deliveryPage(res,'Gleenc staff sign-in',`<form class="card" action="/api/admin/login" method="post"><input type="hidden" name="returnTo" value="delivery-followups"><label>Admin email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label>${adminMfaRequired()?'<label>Authenticator code<input name="otp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code"></label>':''}<button type="submit">Sign in</button></form>`);
 }

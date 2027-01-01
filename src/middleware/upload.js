@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import fs from "node:fs";
 import path from "node:path";
 import multer from "multer";
@@ -341,7 +342,7 @@ export function deleteUploadedFiles(values) {
     try {
       fs.unlinkSync(target);
     } catch (error) {
-      if (error.code !== "ENOENT") console.error(error);
+      if (error.code !== "ENOENT") logOperationalError("upload-cleanup-failed", error);
     }
   }
 }

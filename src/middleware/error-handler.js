@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { validationMessage, validationErrors } from "../lib/validation-message.js";
 import { ZodError } from 'zod';
 import multer from "multer";
@@ -35,10 +36,11 @@ export function errorHandler(error, req, res, _next) {
   }
 
   if (error instanceof ZodError) return res.status(422).json({ success: false, code: "VALIDATION_ERROR", message: validationMessage(error.issues[0] || {}), fieldErrors: validationErrors(error) });
-  const status = error.status || 500;
+  const proposedStatus = Number(error.status || error.statusCode || 500);
+  const status = Number.isInteger(proposedStatus) && proposedStatus >= 400 && proposedStatus <= 599 ? proposedStatus : 500;
 
   if (shouldLogTechnicalError(error, status)) {
-    console.error(error);
+    logOperationalError("http-request-failed", error, { status, requestId: req.requestId });
   }
 
   const message = status === 401 && /\/auth\/login$/.test(req.originalUrl?.split("?")[0] || "")
@@ -48,10 +50,10 @@ export function errorHandler(error, req, res, _next) {
   res.status(status).json({
     success: false,
     message,
-    code: error.code || (status >= 500 ? "SERVER_ERROR" : "REQUEST_ERROR"),
+    code: status >= 500 ? "SERVER_ERROR" : error instanceof HttpError && error.code ? error.code : "REQUEST_ERROR",
     error: {
       message,
-      details: error.details,
+      ...(status < 500 && error instanceof HttpError ? { details: error.details } : {}),
     },
   });
 }

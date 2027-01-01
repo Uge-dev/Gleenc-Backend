@@ -20,6 +20,8 @@ export async function recoverPayment(key) {
     .prepare("SELECT * FROM shared_payment_recoveries WHERE id=?")
     .get(key);
   if (!row || row.status === "processed") return;
+  if (db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=? AND kind IN ('charge_reversed','charge_disputed')").get(row.reference))
+    throw new HttpError(409,"Provider charge is under financial review.");
   if (row.status === "queued") {
     if (
       db

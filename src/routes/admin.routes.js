@@ -1,9 +1,12 @@
+import { logOperationalError } from "../lib/operational-log.js";
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { HttpError } from "../lib/http-error.js";
 import { assertOperationsOrigin } from "../shared/admin-operations.js";
 import { operationsLoginPage } from "../shared/admin-operations-pages.js";
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
-import bcrypt from "bcryptjs";
+import { authenticateAdmin } from "../services/admin-auth.service.js";
+import { adminMfaRequired } from "../lib/admin-mfa.js";
+import { assertStaffOrigin } from "../middleware/staff-guard.js";
 import { db } from "../db/database.js";
 import {
   deleteRecord,
@@ -17,11 +20,9 @@ import {
 import { deleteUploadedFiles, fileUrl, upload } from "../middleware/upload.js";
 import { requireAdmin } from "../middleware/requireAdmin.js";
 import {
-  createSession,
   adminSessionCookieName,
   deleteSession,
-  deleteSessionsForUser,
-  sessionCookieOptions,
+  adminSessionCookieOptions,
 } from "../lib/session.js";
 import { safeErrorMessage, shouldLogTechnicalError } from "../lib/safe-error-message.js";
 import {
@@ -87,7 +88,7 @@ router.get('/commerce/packages/:id/receipt',requireAdmin,(req,res)=>{
 });
 
 
-const adminLoginLimiter = rateLimit({
+const adminLoginLimiter = persistentRateLimit("admin-login", {
   windowMs: 15 * 60 * 1000,
   limit: 8,
   standardHeaders: "draft-8",
@@ -117,11 +118,6 @@ function serializeAdminProfile(row) {
   };
 }
 
-function findAdminByEmail(email) {
-  return db
-    .prepare("SELECT * FROM users WHERE role = 'admin' AND LOWER(email) = ? LIMIT 1")
-    .get(String(email || "").toLowerCase().trim());
-}
 
 function getAdminProfile(userId) {
   const row = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'admin'").get(userId);
@@ -132,7 +128,7 @@ function getAdminProfile(userId) {
 function sendAdminError(res, error, fallback = "Admin request could not be completed.") {
   const status = error?.status || error?.statusCode || 500;
   if (shouldLogTechnicalError(error, status)) {
-    console.error(error);
+    logOperationalError("admin-request-failed", error, { status, requestId: res.req?.requestId });
   }
   const message = safeErrorMessage(error, { status, fallback });
   res.status(status).json({
@@ -169,61 +165,15 @@ function adminAuthForRequest(req) {
 }
 
 router.post("/login", adminLoginLimiter, async (req, res) => {
+  if (adminMfaRequired()) assertStaffOrigin(req.get('Origin'));
   const operations = req.body?.returnTo === 'operations';
   if (operations) assertOperationsOrigin(req.get('Origin'));
   const loginError = (response,status,code,message) => operations ? operationsLoginPage(response,message,status) : sendAdminLoginError(response,status,code,message);
-  const { email, password } = req.body || {};
-  const normalizedEmail = String(email || "").trim().toLowerCase();
-
-  if (!normalizedEmail || !password) {
-    return loginError(
-      res,
-      422,
-      "ADMIN_LOGIN_REQUIRED",
-      "Enter the admin email and password.",
-    );
-  }
-
-  const adminProfile = findAdminByEmail(email);
-  const passwordMatches = adminProfile
-    ? await bcrypt.compare(String(password || ""), adminProfile.password_hash || "")
-    : false;
-
-  if (!adminProfile || !passwordMatches) {
-    return loginError(
-      res,
-      401,
-      "INVALID_ADMIN_LOGIN",
-      "Invalid admin login details.",
-    );
-  }
-
-  if (!adminProfile.is_active) {
-    return loginError(
-      res,
-      403,
-      "ADMIN_ACCOUNT_DISABLED",
-      "This admin account is disabled.",
-    );
-  }
-
-  if (operations && !adminProfile.email_verified) {
-    return loginError(res, 403, "ADMIN_EMAIL_UNVERIFIED", "Verify your administrator email before using the staff console.");
-  }
-
-  deleteSessionsForUser(adminProfile.id);
-  const session = createSession(adminProfile.id, requestMeta(req));
-  res.cookie(adminSessionCookieName, session.token, sessionCookieOptions());
-  logAdminAudit({
-    adminId: adminProfile.id,
-    action: "admin_login",
-    targetType: "admin",
-    targetId: adminProfile.id,
-    summary: "Admin logged in.",
-    metadata: { email: normalizedEmail },
-    ...requestMeta(req),
-  });
-
+  let authenticated;
+  try {authenticated=await authenticateAdmin(req.body||{},requestMeta(req));}
+  catch(error){return loginError(res,error.status||500,'ADMIN_LOGIN_FAILED',error.status&&error.status<500?error.message:error.status===503?error.message:'Staff sign-in could not be completed.');}
+  const {session,user:adminProfile}=authenticated;
+  res.cookie(adminSessionCookieName,session.token,adminSessionCookieOptions());
   if (operations) return res.redirect(303, "/api/v2/admin/operations/page");
   if (req.body?.returnTo === "delivery-followups") return res.redirect(303, "/api/v2/admin/delivery-followups/page");
   res.json({
@@ -235,7 +185,7 @@ router.post("/login", adminLoginLimiter, async (req, res) => {
 
 router.post("/logout", (req, res) => {
   deleteSession(req.cookies?.[adminSessionCookieName]);
-  res.clearCookie(adminSessionCookieName, sessionCookieOptions());
+  res.clearCookie(adminSessionCookieName, adminSessionCookieOptions());
   res.status(204).end();
 });
 

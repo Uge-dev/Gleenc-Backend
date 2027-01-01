@@ -1,5 +1,5 @@
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
 import { requireAuth } from "../middleware/auth.js";
 import { fileUrl, upload } from "../middleware/upload.js";
 import {
@@ -11,14 +11,14 @@ import {
 
 export const kycRouter = Router();
 
-const kycActionLimiter = rateLimit({
+const kycActionLimiter = persistentRateLimit("kyc-action", {
   windowMs: 15 * 60 * 1000,
   limit: 20,
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
 
-const kycUploadLimiter = rateLimit({
+const kycUploadLimiter = persistentRateLimit("kyc-upload", {
   windowMs: 60 * 60 * 1000,
   limit: 12,
   standardHeaders: "draft-8",

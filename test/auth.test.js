@@ -96,9 +96,10 @@ test("user can securely reset a forgotten password", async () => {
       password: originalPassword,
       role: "buyer",
       campus: "FUPRE",
+      phone: "+2348012340101",
     });
 
-  assert.equal(registerResponse.status, 201);
+  assert.equal(registerResponse.status, 201, JSON.stringify(registerResponse.body));
 
   const recoveryResponse = await request(app)
     .post("/api/auth/forgot-password")
@@ -172,7 +173,8 @@ test("admin and member sessions remain isolated with the unified account",async(
  assert.equal((await admin.get('/api/auth/me')).status,401);
  assert.equal((await admin.get('/api/commerce/orders')).status,401);
  const member=request.agent(app);
- await member.post('/api/auth/register').send({name:'Portal Member',email:'portal-member@gleank.local',password:'PortalMember123!'});
+ const registration=await member.post('/api/auth/register').send({name:'Portal Member',email:'portal-member@gleank.local',password:'PortalMember123!',phone:'+2348012340102'});
+ assert.equal(registration.status,201,JSON.stringify(registration.body));
  assert.equal((await member.get('/api/admin/overview')).status,401);
  assert.equal((await member.get('/api/commerce/orders')).status,200);
 });

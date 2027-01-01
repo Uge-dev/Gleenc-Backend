@@ -317,7 +317,7 @@ export function dispatchV2(userId, orderId, packageId, body) {
 }
 export function markDeliveredV2(userId, orderId, packageId, body) {
   const data = z.object({ proofId: z.string().min(1).max(140).optional() }).strict().parse(body);
-  if (data.proofId) ownedMedia(userId, [data.proofId], ['image', 'evidence', 'receipt']);
+  if (data.proofId) ownedMedia(userId, [data.proofId], ['evidence', 'receipt']);
   return transaction(() => {
     const order = ownedOrderV2(userId, orderId, 'seller');
     lockUsers([order.buyer_id, order.seller_id]);
@@ -829,7 +829,8 @@ export function recoverSellerLiability(adminId, liabilityId) {
     return { id: liability.id, status: current.status, recoveredKobo: Number(current.recovered_kobo), remainingKobo: Math.max(0, Number(current.seller_kobo) + Number(current.promoter_kobo) + Number(current.delivery_kobo) - Number(current.recovered_kobo)), refundQueued: current.status === 'recovered' };
   });
 }
-export function applyRefund(refundId) {
+const verifiedProviderRefund = Symbol("verified provider refund");
+export function applyRefund(refundId, proof) {
   transaction(() => {
     const refund = db
       .prepare("SELECT * FROM shared_refunds WHERE id=?")
@@ -840,11 +841,14 @@ export function applyRefund(refundId) {
         .get(refund.line_id),
       o = db.prepare("SELECT * FROM shared_orders WHERE id=?").get(l.order_id);
     lockUsers([o.buyer_id, o.seller_id, l.promoter_id]);
-    if (
-      db.prepare("SELECT status FROM shared_refunds WHERE id=?").get(refundId)
-        .status === "processed"
-    )
-      return;
+    const fresh=db.prepare("SELECT * FROM shared_refunds WHERE id=?").get(refundId);
+    if (["processed","recovery_required"].includes(fresh.status)) return;
+    const c = db.prepare("SELECT * FROM shared_checkouts WHERE id=?").get(o.checkout_id);
+    if (c.provider === "wallet" ? fresh.status !== "queued" :
+        c.provider !== "paystack" || fresh.status !== "pending" || !fresh.provider_id || proof !== verifiedProviderRefund)
+      throw new HttpError(409,"Refund requires confirmed settlement.");
+    if (!Number.isSafeInteger(Number(fresh.amount_kobo)) || Number(fresh.amount_kobo)<=0)
+      throw new HttpError(409,"Invalid refund amount.");
     walletChange(
       o.seller_id,
       "held",
@@ -860,9 +864,6 @@ export function applyRefund(refundId) {
         "refund-commission:" + l.id,
         l.id,
       );
-    const c = db
-      .prepare("SELECT * FROM shared_checkouts WHERE id=?")
-      .get(o.checkout_id);
     if (c.provider === "wallet")
       walletChange(
         o.buyer_id,
@@ -921,6 +922,10 @@ export async function processRefund(refundId) {
     applyRefund(r.id);
     return;
   }
+  // Disputed/reversed charges require a human reconciliation before another
+  // refund is submitted (a chargeback may already have returned the money).
+  if (db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=? AND kind IN ('charge_reversed','charge_disputed')").get(r.reference))
+    throw new HttpError(409,"Provider charge is under financial review.");
   if (r.status === "queued") {
     const claim = db
       .prepare(
@@ -946,7 +951,7 @@ export async function processRefund(refundId) {
     const result=await verifyProviderRefundRecord(fresh.provider_id,r.id,r.reference,r.amount_kobo);
     if(result.status==='processed') {
       claimProviderRefund('refund',r.id,fresh.provider_id);
-      applyRefund(r.id);
+      applyRefund(r.id,verifiedProviderRefund);
     }
   }
 }

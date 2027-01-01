@@ -197,6 +197,7 @@ export function addProductComment(userId, productId, input) {
     throw new HttpError(422, "Comments must be between 1 and 500 characters.");
   }
 
+  assertSafeText(cleanBody,"Comment");
   if (parentCommentId) {
     const parent = productCommentById(parentCommentId);
     assertUnblocked(userId,parent.user_id);
@@ -374,10 +375,11 @@ export function productComments(productId, viewer = null, pagination = {}) {
     LEFT JOIN product_comments parent_comments
       ON parent_comments.id = product_comments.parent_comment_id
     LEFT JOIN users reply_to_user ON reply_to_user.id = parent_comments.user_id
-    WHERE product_comments.product_id = ?
+    WHERE product_comments.product_id = ? AND users.is_active=1
+      AND NOT EXISTS(SELECT 1 FROM shared_blocks b WHERE (b.user_id=? AND b.target_id=users.id) OR (b.target_id=? AND b.user_id=users.id))
     ORDER BY ${sort}
     LIMIT ? OFFSET ?
-  `).all(productId,limit,offset).map((row) => serializeComment(row, viewer));
+  `).all(productId,viewer?.user_id || viewer?.id || "",viewer?.user_id || viewer?.id || "",limit,offset).map((row) => serializeComment(row, viewer));
 }
 
 export function likeProductComment(userId, productId, commentId) {

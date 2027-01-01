@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {randomBytes} from 'node:crypto';
+import sharp from 'sharp';
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'gleenc-protected-story-'));
+Object.assign(process.env,{NODE_ENV:'test',DATABASE_PROVIDER:'sqlite',DATABASE_URL:'',DATABASE_PATH:path.join(dir,'data.sqlite'),UPLOADS_PATH:path.join(dir,'uploads'),SHARED_PRIVATE_STORAGE_PATH:path.join(dir,'private'),SHARED_PRIVATE_STORAGE:'database',SHARED_MEDIA_ENCRYPTION_KEY:randomBytes(32).toString('hex'),JWT_SECRET:'isolated-story-media-test-123456789012345678901234',PAYMENT_PROVIDER:'local',FRONTEND_URL:'http://localhost:5173',STORAGE_PROVIDER:'local',AUTO_VERIFY_AUTH:'true'});
+delete process.env.MEDIA_SECURITY_MODE;
+await import('../src/app.js');
+const {db}=await import('../src/db/database.js');
+const {now,TERMS_VERSION}=await import('../src/shared/core.js');
+const {storeMedia,ownedMedia}=await import('../src/shared/media.js');
+const {createStory,storyMedia,reshareStory,createSocialPost,cleanupExpiredStories,replyToStory}=await import('../src/shared/community.js');
+const {withMediaFile}=await import('../src/shared/media-file-storage.js');
+const {messageView,directConversation,sendChat}=await import('../src/shared/chat.js');
+const {blockAccount}=await import('../src/shared/account.js');
+for(const id of ['owner','friend','outside']){
+  db.prepare('INSERT INTO users(id,name,email,password_hash,role,email_verified,created_at,updated_at) VALUES(?,?,?,?,?,1,?,?)').run(id,id,id+'@example.test','unused','buyer',now(),now());
+  db.prepare('INSERT INTO shared_profiles(user_id,terms_version,updated_at) VALUES(?,?,?)').run(id,TERMS_VERSION,now());
+}
+db.prepare('INSERT INTO shared_follows(user_id,target_id,created_at) VALUES(?,?,?)').run('friend','owner',now());
+const buffer=await sharp({create:{width:40,height:40,channels:3,background:'#ff5500'}}).jpeg().toBuffer();
+const file={buffer,originalname:'story.jpg'};
+let story,uploaded,friendCopy;
+test('new stories use encrypted private bytes with no public URL; reuse into a public post is denied',async()=>{
+  uploaded=await storeMedia('owner',file,'image','story');
+  assert.equal(uploaded.url,null);
+  const row=db.prepare('SELECT * FROM shared_media WHERE id=?').get(uploaded.id);
+  assert.equal(row.public_url,'');assert.equal(row.private_path,'');assert.equal(row.access_scope,'story');
+  assert.ok(db.prepare('SELECT 1 FROM shared_media_payloads WHERE media_id=?').get(uploaded.id));
+  assert.throws(()=>ownedMedia('owner',[uploaded.id],['image']),{status:422});
+  assert.throws(()=>createSocialPost('owner',{caption:'No leak',mediaIds:[uploaded.id],hashtags:[],mentions:[],collaborators:[]}),{status:422});
+  const publicFile=await storeMedia('owner',file,'image','social');
+  assert.ok(publicFile.url);
+  assert.throws(()=>createStory('owner',{mediaId:publicFile.id,caption:''}),{status:422});
+  await assert.rejects(storeMedia('owner',file,'image','chat'),{status:422});
+  await assert.rejects(storeMedia('owner',file,'avatar','story'),{status:422});
+  story=createStory('owner',{mediaId:uploaded.id,caption:'Private',audience:'followers'});
+  assert.equal(story.media.url,'/api/v2/stories/'+story.id+'/media');
+  assert.equal(storyMedia('owner',story.id).id,uploaded.id);
+  assert.equal(storyMedia('friend',story.id).id,uploaded.id);
+  assert.throws(()=>storyMedia('outside',story.id),{status:404});
+  assert.throws(()=>storyMedia(null,story.id),{status:404});
+  await withMediaFile(storyMedia('friend',story.id),async filename=>assert.equal((await sharp(filename).metadata()).format,'webp'));
+});
+test('reshare media obeys ancestor, blocks and expiration; no direct chat bypass',async()=>{
+  friendCopy=reshareStory('friend',story.id,{caption:'Reshared'});
+  assert.equal(storyMedia('friend',friendCopy.id).id,uploaded.id);
+  assert.throws(()=>storyMedia('outside',friendCopy.id),{status:404});
+  const conversation=directConversation('outside','owner');
+  assert.throws(()=>sendChat('outside',conversation.id,{body:'Guess',storyId:story.id},'outside-key'),{status:422});
+  const reply=await replyToStory('friend',story.id,'Nice story','friend-key');
+  assert.match(reply.context.previewDataUrl,/^data:image\/jpeg;base64,/);
+  const row=db.prepare('SELECT * FROM messages WHERE id=?').get(reply.id);
+  assert.equal(JSON.parse(row.context_snapshot).previewDataUrl,null);
+  assert.equal(messageView('friend',row).context.previewUrl,'/api/v2/stories/'+story.id+'/media');
+  blockAccount('owner','friend',true);
+  assert.throws(()=>storyMedia('friend',story.id),{status:404});
+  assert.throws(()=>storyMedia('friend',friendCopy.id),{status:404});
+  const redacted=messageView('friend',row).context;
+  assert.equal(redacted.previewUrl,null);assert.equal(redacted.previewDataUrl,null);assert.equal(redacted.caption,'');
+});
+test('expired story payload is retired, not republishable; unrelated public assets remain',async()=>{
+  db.prepare("UPDATE shared_stories SET expires_at=? WHERE media_id=?").run('2001-01-01T00:00:00.000Z',uploaded.id);
+  assert.throws(()=>storyMedia('owner',story.id),{status:404});
+  await cleanupExpiredStories();
+  assert.equal(db.prepare('SELECT scan_status FROM shared_media WHERE id=?').get(uploaded.id).scan_status,'expired');
+  assert.equal(db.prepare('SELECT 1 FROM shared_media_payloads WHERE media_id=?').get(uploaded.id),undefined);
+  assert.throws(()=>createStory('owner',{mediaId:uploaded.id}),{status:422});
+  assert.ok(db.prepare("SELECT 1 FROM shared_media WHERE access_scope='social' AND scan_status='clean'").get());
+});
+
+test('abandoned story uploads are retired after a day, without deleting pending uploads',async()=>{
+  const abandoned=await storeMedia('owner',file,'image','story');
+  const pending=await storeMedia('owner',file,'image','story');
+  db.prepare('UPDATE shared_media SET created_at=? WHERE id=?').run('2001-01-01T00:00:00.000Z',abandoned.id);
+  await cleanupExpiredStories();
+  assert.equal(db.prepare('SELECT scan_status FROM shared_media WHERE id=?').get(abandoned.id).scan_status,'expired');
+  assert.equal(db.prepare('SELECT 1 FROM shared_media_payloads WHERE media_id=?').get(abandoned.id),undefined);
+  assert.equal(db.prepare('SELECT scan_status FROM shared_media WHERE id=?').get(pending.id).scan_status,'clean');
+  assert.ok(db.prepare('SELECT 1 FROM shared_media_payloads WHERE media_id=?').get(pending.id));
+});

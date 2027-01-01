@@ -1,4 +1,7 @@
 import "dotenv/config";
+import { assertProductionSecurity } from "./infrastructure-security.js";
+
+assertProductionSecurity();
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 

@@ -1,11 +1,13 @@
 import nodemailer from "nodemailer";
 import { env } from "../config/env.js";
 import { HttpError } from "../lib/http-error.js";
+import { mobilePublicOrigin } from "../shared/public-mobile-origin.js";
 
 function authLink(path,kind,token) {
-  if(!process.env.AUTH_LINK_ORIGIN)return buildFrontendUrl(path);
-  const base=new URL(process.env.AUTH_LINK_ORIGIN);
-  if(base.protocol!=='https:' && !(env.nodeEnv!=='production' && base.protocol==='http:' && ['localhost','127.0.0.1'].includes(base.hostname)))throw new Error('Use a secure authentication-link origin.');
+  if (!process.env.AUTH_LINK_ORIGIN && !env.isProduction) return buildFrontendUrl(path);
+  const origin = mobilePublicOrigin('AUTH_LINK_ORIGIN', { allowLocal: true });
+  if (!origin) throw new Error('Use the secure GleencIt authentication-link origin.');
+  const base = new URL(origin);
   base.pathname='/api/v2/auth/'+kind+'-link';base.search=new URLSearchParams({token}).toString();return base.toString();
 }
 export function buildFrontendUrl(path) {

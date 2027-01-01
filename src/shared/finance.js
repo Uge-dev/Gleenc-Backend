@@ -26,7 +26,7 @@ export function assertWalletBalanced(userId) {
     FROM shared_ledger WHERE user_id=?
   ) SELECT COALESCE(a.available_kobo,0) AS available_kobo,COALESCE(a.held_kobo,0) AS held_kobo,t.* FROM totals t LEFT JOIN shared_wallet_accounts a ON a.user_id=?`).get(userId,userId);
   if (number(row.invalid_entries) || number(row.available_kobo)!==number(row.ledger_available) || number(row.held_kobo)!==number(row.ledger_held) ||
-      !Number.isSafeInteger(number(row.available_kobo)) || !Number.isSafeInteger(number(row.held_kobo))) {
+      !Number.isSafeInteger(number(row.available_kobo)) || !Number.isSafeInteger(number(row.held_kobo)) || number(row.available_kobo)<0 || number(row.held_kobo)<0) {
     const e=new HttpError(409,'Wallet is under financial review.');
     e.financeReason='ledger_mismatch';
     throw e;
@@ -86,7 +86,8 @@ export function financeOverview(adminId) {
     ) ORDER BY a.last_attempt_at DESC LIMIT 100`).all();
   const liabilities=db.prepare(`SELECT l.id,l.seller_id,l.status,l.seller_kobo+l.promoter_kobo+l.delivery_kobo AS due_kobo,l.recovered_kobo,l.created_at FROM shared_seller_liabilities l WHERE l.status='open' ORDER BY l.created_at,l.id LIMIT 100`).all();
   const holds=db.prepare('SELECT user_id,reason,created_at FROM shared_wallet_holds ORDER BY created_at,user_id LIMIT 100').all();
-  return {currency:'NGN',paymentMode:env.paymentProvider==='paystack'?env.paystackMode:'unavailable',generatedAt:now(),balances:{accounts:number(balances.accounts),availableKobo:number(balances.available),heldKobo:number(balances.held),mismatchCount:number(balances.mismatches)},mismatches,refunds,withdrawals,recoveries,exceptions,liabilities,holds,totals:{refunds:groups('shared_refunds'),withdrawals:groups('shared_transfers'),recoveries:groups('shared_payment_recoveries')}};
+  const paymentIncidents=db.prepare('SELECT reference,kind,target_id,created_at FROM shared_payment_incidents ORDER BY created_at DESC LIMIT 100').all();
+  return {paymentIncidents,currency:'NGN',paymentMode:env.paymentProvider==='paystack'?env.paystackMode:'unavailable',generatedAt:now(),balances:{accounts:number(balances.accounts),availableKobo:number(balances.available),heldKobo:number(balances.held),mismatchCount:number(balances.mismatches)},mismatches,refunds,withdrawals,recoveries,exceptions,liabilities,holds,totals:{refunds:groups('shared_refunds'),withdrawals:groups('shared_transfers'),recoveries:groups('shared_payment_recoveries')}};
 }
 
 // A provider refund ID represents one remote refund, even if two equal-value

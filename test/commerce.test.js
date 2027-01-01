@@ -5,6 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import request from "supertest";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 process.env.NODE_ENV = "test";
 process.env.DATABASE_PROVIDER = "sqlite";
 const testDirectory = fs.mkdtempSync(
@@ -28,7 +31,7 @@ const { db } = await import("../src/db/database.js");
 const { createProduct } = await import("../src/services/listing.service.js");
 const { productSchema } = await import("../src/schemas/seller.schemas.js");
 const { adminUpdatePayout } = await import("../src/services/payout.service.js");
-const { applyTransfer, settlePayout } =
+const { applyTransfer, settlePayout, assertPayoutAccountAvailable } =
   await import("../src/services/settlement.service.js");
 const { env } = await import("../src/config/env.js");
 const seller = request.agent(app),
@@ -71,14 +74,15 @@ async function createPaidOrder() {
   return id;
 }
 test("signup uses one account and defers selling setup; rejects privilege escalation", async () => {
-  for (const [agent, email] of [
-    [seller, "seller@commerce.test"],
-    [buyer, "buyer@commerce.test"],
-    [stranger, "stranger@commerce.test"],
+  for (const [agent, email, phone] of [
+    [seller, "seller@commerce.test", "+2348012345601"],
+    [buyer, "buyer@commerce.test", "+2348012345602"],
+    [stranger, "stranger@commerce.test", "+2348012345603"],
   ]) {
     const r = await agent.post("/api/auth/register").send({
       name: "Commerce User",
       email,
+      phone,
       password: "Commerce123!",
       role: "seller",
       storeName: "Ignored",
@@ -95,6 +99,7 @@ test("signup uses one account and defers selling setup; rejects privilege escala
       await request(app).post("/api/auth/register").send({
         name: "Bad Admin",
         email: "admin@commerce.test",
+        phone: "+2348012345604",
         password: "Commerce123!",
         role: "admin",
       })
@@ -381,6 +386,26 @@ test("last package confirmation makes payout eligible but not released", async (
     /verified payout transfer/,
   );
 });
+// These tests use a fresh temporary SQLite database. Verify the account-wide
+// quarantine, then remove only this synthetic hold so unrelated later cases
+// can exercise normal payout settlement. Keep the conflict incident and payout.
+function verifyAndClearSyntheticTransferHold(userId, reference, payoutId) {
+  const reason = "Legacy transfer requires finance reconciliation";
+  assert.equal(
+    db.prepare("SELECT reason FROM shared_wallet_holds WHERE user_id=?").get(userId)?.reason,
+    reason,
+  );
+  assert.equal(
+    db.prepare("SELECT target_id FROM shared_payment_incidents WHERE reference=? AND kind='legacy_transfer_conflict'").get(reference)?.target_id,
+    payoutId,
+  );
+  assert.throws(() => assertPayoutAccountAvailable(userId), /Payouts are paused for financial review/);
+  assert.equal(
+    db.prepare("DELETE FROM shared_wallet_holds WHERE user_id=? AND reason=?").run(userId, reason).changes,
+    1,
+  );
+}
+
 test("transfer verification matches amount and recipient and handles duplicate events and reversal", async () => {
   const payout = db
     .prepare("SELECT * FROM payouts WHERE order_id=?")
@@ -397,6 +422,7 @@ test("transfer verification matches amount and recipient and handles duplicate e
     reference: "test-transfer-reference",
     amount: payout.seller_amount_kobo,
     currency: "NGN",
+    domain: "test",
     recipient: { recipient_code: "RCP_TEST" },
     status: "success",
     transfer_code: "TRF_TEST",
@@ -419,6 +445,7 @@ test("transfer verification matches amount and recipient and handles duplicate e
     db.prepare("SELECT status FROM payouts WHERE id=?").get(payout.id).status,
     "blocked",
   );
+  verifyAndClearSyntheticTransferHold(payout.seller_id, data.reference, payout.id);
 });
 test("wrong code attempts lock persistently and transport proof alone never completes delivery", async () => {
   const id = await createPaidOrder();
@@ -552,6 +579,7 @@ test("pending transfers are verified with the same reference and only provider s
           reference,
           amount: payout.seller_amount_kobo,
           currency: "NGN",
+          domain: "test",
           recipient: { recipient_code: "RCP_MOCK" },
           transfer_code: "TRF_MOCK",
         },
@@ -582,6 +610,7 @@ test("pending transfers are verified with the same reference and only provider s
       reference,
       amount: payout.seller_amount_kobo,
       currency: "NGN",
+      domain: "test",
       recipient: { recipient_code: "RCP_MOCK" },
       transfer_code: "TRF_MOCK",
     },
@@ -600,20 +629,15 @@ test("pending transfers are verified with the same reference and only provider s
     db.prepare("SELECT status FROM payouts WHERE id=?").get(payout.id).status,
     "released",
   );
-  const signature = crypto
-    .createHmac("sha512", env.paystackSecretKey)
-    .update(body)
-    .digest("hex");
-  assert.equal(
-    (
-      await request(app)
-        .post("/api/payments/webhook")
-        .set("Content-Type", "application/json")
-        .set("x-paystack-signature", signature)
-        .send(body)
-    ).status,
-    200,
-  );
+  const signature = crypto.createHmac("sha512",env.paystackSecretKey).update(body).digest("hex");
+  env.paymentProvider="paystack";
+  globalThis.fetch=async url=>{
+    assert.ok(String(url).endsWith("/transfer/verify/"+reference));
+    return {ok:true,json:async()=>({status:true,data:payload.data})};
+  };
+  try {
+    assert.equal((await request(app).post("/api/payments/webhook").set("Content-Type","application/json").set("x-paystack-signature",signature).send(body)).status,200);
+  } finally {env.paymentProvider=previousProvider;globalThis.fetch=previousFetch;}
   assert.equal(
     db.prepare("SELECT status FROM payouts WHERE id=?").get(payout.id).status,
     "blocked",
@@ -651,11 +675,23 @@ test("video posts allow ordinary verified users, reject disguised files, and pro
       contentType: "video/mp4",
     });
   assert.equal(bad.status, 415);
-  // Container-header fixture exercises local storage; real codec playback is a staging check.
-  const fixture = Buffer.from(
-    "000000186674797069736f6d0000000069736f6d6d703432",
-    "hex",
-  );
+  // A container signature is not a playable video; verify the codec rejects it.
+  const headerOnly = await buyer
+    .post("/api/social/posts")
+    .field("caption", "Invalid video")
+    .attach("video", Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex"), {
+      filename: "header-only.mp4",
+      contentType: "video/mp4",
+    });
+  assert.equal(headerOnly.status, 422, JSON.stringify(headerOnly.body));
+
+  // Generate an actual, tiny H.264 clip with the existing bundled encoder.
+  const videoFile = path.join(testDirectory, "review-fixture.mp4");
+  execFileSync(require("@ffmpeg-installer/ffmpeg").path, [
+    "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=5:d=1",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", videoFile,
+  ]);
+  const fixture = fs.readFileSync(videoFile);
   const created = await buyer
     .post("/api/social/posts")
     .field("caption", "A real community review")
@@ -833,6 +869,7 @@ test("earning transfer webhooks validate amount and recipient and handle duplica
     reference: "earning-test-ref",
     amount: 200000,
     currency: "NGN",
+    domain: "test",
     recipient: { recipient_code: "RCP_earner" },
     status: "success",
     transfer_code: "TRF_earning",
@@ -857,6 +894,8 @@ test("earning transfer webhooks validate amount and recipient and handle duplica
       .status,
     "blocked",
   );
+  const earner = db.prepare("SELECT seller_id FROM earning_payouts WHERE id=?").get(earningId);
+  verifyAndClearSyntheticTransferHold(earner.seller_id, data.reference, earningId);
 });
 
 test("latest catalog ignores engagement ranking and sorts by upload timestamp", async () => {
@@ -974,6 +1013,7 @@ test("earning settlement waits for delivery, respects admin holds, and reconcile
           reference,
           amount: 50000,
           currency: "NGN",
+          domain: "test",
           recipient: { recipient_code: "RCP_EARNING_TEST" },
           transfer_code: "TRF_EARNING_TEST",
         },

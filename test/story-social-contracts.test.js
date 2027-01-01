@@ -34,8 +34,11 @@ test('story privacy, unique viewers, social edits, repost attribution and lifeti
     await ok(call(name, 'post', '/me/terms', { version: TERMS_VERSION }));
   }
   const mediaId = 'story-contract-media';
-  await sharp({ create: { width: 24, height: 24, channels: 3, background: '#e84439' } }).jpeg().toFile(path.join(directory, 'story.jpg'));
-  db.prepare("INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run(mediaId, accounts.author, 'image', 'image/jpeg', 'story.jpg', 100, path.join(directory, 'story.jpg'), 'https://example.com/story.jpg', 'clean', now());
+  const privateDirectory=path.join(directory,'private');
+  fs.mkdirSync(privateDirectory,{recursive:true});
+  const storyFile=path.join(privateDirectory,'story.jpg');
+  await sharp({ create: { width: 24, height: 24, channels: 3, background: '#e84439' } }).jpeg().toFile(storyFile);
+  db.prepare("INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,access_scope,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(mediaId, accounts.author, 'image', 'image/jpeg', 'story.jpg', fs.statSync(storyFile).size, storyFile, '', 'clean', 'story', now());
   await ok(call('author', 'put', '/me/story-settings', { audience: 'close_friends', allowReshare: false, closeFriends: [accounts.friend], hiddenUsers: [accounts.hidden] }));
   const story = await ok(call('author', 'post', '/stories', { mediaId, caption: 'Hello friends' }));
   assert.equal((await ok(call('friend', 'get', '/stories'))).stories.length, 1);
@@ -57,11 +60,21 @@ test('story privacy, unique viewers, social edits, repost attribution and lifeti
   assert.equal(reply.context.storyId, story.id);
   assert.equal(reply.context.caption, 'Hello friends');
   assert.match(reply.context.previewDataUrl, /^data:image\/jpeg;base64,/);
-  const reshare = await ok(call('friend', 'post', `/stories/${story.id}/reshare`, { caption: 'My version of this story' }));
-  assert.equal(reshare.originalStoryId, story.id);
+  // Changing story defaults applies to future stories, not the original
+  // item's explicit allowReshare=false. Cover both the denial and fresh share.
+  assert.equal((await call('friend','post',`/stories/${story.id}/reshare`,{})).status,403);
+  const shareable = await ok(call('author','post','/stories',{mediaId,caption:'Shareable story',audience:'close_friends',allowReshare:true}));
+  const reshare = await ok(call('friend', 'post', `/stories/${shareable.id}/reshare`, { caption: 'My version of this story' }));
+  assert.equal(reshare.originalStoryId, shareable.id);
   assert.equal(reshare.caption, 'My version of this story');
-  assert.equal((await call('friend', 'post', `/stories/${story.id}/reshare`, {})).status, 409);
-  assert.equal((await ok(call('friend', 'get', '/stories'))).stories.find(item => item.id === story.id).reshared, true);
+  assert.equal((await call('friend', 'post', `/stories/${shareable.id}/reshare`, {})).status, 409);
+  assert.equal((await ok(call('friend', 'get', '/stories'))).stories.find(item => item.id === shareable.id).reshared, true);
+  assert.equal((await call('hidden','get',`/stories/${reshare.id}`)).status,404);
+  assert.equal((await call('hidden','post','/reports',{kind:'story',targetId:shareable.id,reason:'unsafe'})).status,404);
+  const report=await ok(call('friend','post','/reports',{kind:'story',targetId:shareable.id,reason:'unsafe'}));
+  assert.equal(report.status,'pending');
+  assert.equal((await ok(call('friend','post','/reports',{kind:'story',targetId:shareable.id,reason:'unsafe'}))).id,report.id);
+
 
   const post = await ok(call('author', 'post', '/social/posts', { caption: 'A safe social post', hashtags: [], mentions: [], collaborators: [], mediaIds: [] }));
   await ok(call('friend', 'post', `/social/posts/${post.id}/view`, {}));

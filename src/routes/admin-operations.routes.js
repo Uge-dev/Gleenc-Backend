@@ -10,7 +10,7 @@ import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { HttpError } from '../lib/http-error.js';
 import { requireAdminRole, requireEmailVerified } from '../middleware/auth.js';
-import { deleteSession, adminSessionCookieName, sessionCookieOptions } from '../lib/session.js';
+import { deleteSession, adminSessionCookieName, adminSessionCookieOptions } from '../lib/session.js';
 import { assertOperationsOrigin, operationsQueue, resolveAdminReport, reviewPendingListing, decideDispute, getIssueEvidence, getOperationsMedia } from '../shared/admin-operations.js';
 import { operationsLoginPage, operationsDashboard, operationsError, deletionQueuePage } from '../shared/admin-operations-pages.js';
 import { verificationQueue, verificationCase, getVerificationEvidence } from '../shared/admin-verification.js';
@@ -22,7 +22,7 @@ export const adminOperationsRouter = Router();
 const base='/api/v2/admin/operations';
 adminOperationsRouter.use(rateLimit({windowMs:60_000,limit:120,standardHeaders:'draft-8',legacyHeaders:false}));
 adminOperationsRouter.use((_req,res,next)=>{res.set('Cache-Control','no-store');next();});
-adminOperationsRouter.get('/login',(req,res)=>req.auth?.role==='admin' ? res.redirect(303,base+'/page') : operationsLoginPage(res));
+adminOperationsRouter.get('/login',(req,res)=>req.auth?.role==='admin' && req.query.reauth!=='1' ? res.redirect(303,base+'/page') : operationsLoginPage(res));
 adminOperationsRouter.get('/',(_req,res)=>res.redirect(303,base+'/page'));
 adminOperationsRouter.get('/page',(req,res,next)=>req.auth?next():res.redirect(303,base+'/login'));
 adminOperationsRouter.use(requireAdminRole,requireEmailVerified);
@@ -100,4 +100,4 @@ async function sendEvidence(res,row,inline=false,allowPublicCloud=true){
 }
 adminOperationsRouter.get('/disputes/:id/evidence/:mediaId',async(req,res)=>{await sendEvidence(res,getIssueEvidence(actor(req),req.params.id,req.params.mediaId));});
 adminOperationsRouter.get('/:section/:id/media/:mediaId',async(req,res)=>{const section=z.enum(['reports','listings']).parse(req.params.section);const row=getOperationsMedia(actor(req),section,req.params.id,req.params.mediaId);const inline=req.query.download!=='1'&&/^image\/(jpeg|png|webp|gif)$/.test(row.mime_type);await sendEvidence(res,row,inline);});
-adminOperationsRouter.post('/logout',(req,res)=>{deleteSession(req.cookies?.[adminSessionCookieName]);res.clearCookie(adminSessionCookieName,sessionCookieOptions());res.redirect(303,base+'/login');});
+adminOperationsRouter.post('/logout',(req,res)=>{deleteSession(req.cookies?.[adminSessionCookieName]);res.clearCookie(adminSessionCookieName,adminSessionCookieOptions());res.redirect(303,base+'/login');});

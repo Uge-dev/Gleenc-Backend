@@ -131,6 +131,8 @@ function detect(buffer, kind) {
 export async function storeMedia(userId, file, kind, scope = "product", trim = {}) {
   if (!file?.buffer?.length) throw new HttpError(422, "Choose a file.");
   if (!['product', 'social', 'story', 'chat', 'delivery'].includes(scope)) throw new HttpError(422, "Invalid upload purpose.");
+  if (scope === 'story' && !['image','video'].includes(kind)) throw new HttpError(422, 'Choose an image or video for a story.');
+  if (scope === 'chat' && !['chat_image','chat_video','voice','document'].includes(kind)) throw new HttpError(422, 'Choose a private chat attachment.');
   if ((['delivery_photo','delivery_video'].includes(kind)) !== (scope==='delivery')) throw new HttpError(422,'Choose private delivery evidence as the upload purpose.');
   if ((kind === 'chat_video' || kind === 'chat_image') && scope !== 'chat') throw new HttpError(422, "Choose chat upload purpose.");
   if (file.buffer.length > 256 * 1024 * 1024) throw new HttpError(413, "The selected file is too large to process.");
@@ -235,7 +237,8 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     kind,
   );
   const durable = databaseMediaStorage;
-  const cloudPublic = publicKind && isCloudinaryEnabled();
+  const publiclyShareable = publicKind && scope !== "story";
+  const cloudPublic = publiclyShareable && isCloudinaryEnabled();
   if (durable && !cloudPublic && buffer.length > MAX_PRIVATE_MEDIA_BYTES) {
     throw new HttpError(413, 'Private file exceeds the hosted 16 MB limit.');
   }
@@ -253,14 +256,14 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
       });
       publicUrl = result.secure_url;
       if (durable && !cloudMediaUrl(publicUrl)) throw new HttpError(503, 'Unexpected cloud storage response.');
-    } else if (publicKind) publicUrl = "/api/v2/media/" + mediaId + "/public";
+    } else if (publiclyShareable) publicUrl = "/api/v2/media/" + mediaId + "/public";
     transaction(() => {
       db.prepare(
-        "INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO shared_media(id,owner_id,kind,mime_type,name,bytes,private_path,public_url,scan_status,provenance_json,access_scope,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       ).run(
         mediaId, userId, kind, detected.mime,
         path.basename(file.originalname || "file").replace(/[^a-zA-Z0-9 ._-]/g, "").slice(0, 120) || "file",
-        buffer.length, target, publicUrl, "clean", JSON.stringify(provenance), now(),
+        buffer.length, target, publicUrl, "clean", JSON.stringify(provenance), scope, now(),
       );
       if (durable && !cloudPublic) saveMediaPayload(mediaId, buffer);
     });
@@ -276,14 +279,14 @@ export async function storeMedia(userId, file, kind, scope = "product", trim = {
     url: publicUrl || null,
   };
 }
-export function ownedMedia(userId, ids, kinds) {
+export function ownedMedia(userId, ids, kinds, {story = false} = {}) {
   return ids.map((mediaId) => {
     const row = db
       .prepare(
         "SELECT * FROM shared_media WHERE id=? AND owner_id=? AND scan_status=?",
       )
       .get(mediaId, userId, "clean");
-    if (!row || !kinds.includes(row.kind))
+    if (!row || !kinds.includes(row.kind) || (story ? row.access_scope !== "story" : ["story","legacy_story"].includes(row.access_scope)))
       throw new HttpError(
         422,
         "A selected file is unavailable or does not belong to you.",

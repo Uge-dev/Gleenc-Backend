@@ -77,9 +77,11 @@ test('delivery settles independently after the last blocked item is refunded',()
 });
 test('ledger conflict and inconsistent balance block release and withdrawals without rewriting money',async()=>{
   assert.throws(()=>walletChange('seller','held',1,'sale:healthy-line','healthy-line'),/conflicts/);
+  order('mismatch-order',{owner:'bad'});line('mismatch-line','mismatch-order',{owner:'bad'});
   db.prepare("UPDATE shared_wallet_accounts SET available_kobo=available_kobo+100 WHERE user_id='bad'").run();
   assert.throws(()=>assertWalletBalanced('bad'),/financial review/);
-  order('mismatch-order',{owner:'bad'});line('mismatch-line','mismatch-order',{owner:'bad'});
+  assert.throws(()=>walletChange('bad','available',100,'blocked-credit'),/financial review/);
+  assert.equal(lookup('blocked-credit'),undefined);
   assert.equal(releaseEligible().failed,1);
   assert.equal(lookup('release:mismatch-line'),undefined);
   // Add a real-format fixture recipient; no provider call may be attempted.
@@ -115,7 +117,7 @@ test('provider refund verification handles numeric transaction IDs and rejects m
     await assert.rejects(()=>linkProviderRefund('staff',second.id,'111'),/does not match/);
     assert.throws(()=>claimProviderRefund('refund',second.id,'111'),/already linked/);
     note=first.id;mode='live';await assert.rejects(()=>verifyProviderRefundRecord('111',first.id,'PAY-remote',10000),/does not match/);
-    mode='test';await processRefund(first.id);await processRefund(first.id);
+    mode='test';assert.throws(()=>applyRefund(first.id),/confirmed settlement/);await processRefund(first.id);await processRefund(first.id);
     assert.equal(db.prepare('SELECT status FROM shared_refunds WHERE id=?').get(first.id).status,'processed');
     assert.equal(db.prepare('SELECT status FROM shared_refunds WHERE id=?').get(second.id).status,'needs_reconciliation');
   }finally{globalThis.fetch=original;}

@@ -1,6 +1,6 @@
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { Router } from 'express';
 import multer from 'multer';
-import rateLimit from 'express-rate-limit';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -45,7 +45,7 @@ socialRouter.get('/posts', (req, res) => {
         imageUrl: JSON.parse(p.image_urls || '[]')[0] || '', referralId: p.referral_id || '', mode: p.mode || '' }));
     res.json({ posts, next: rows.length === 50 ? rows.at(-1).created_at + ':' + rows.at(-1).id : null });
 });
-socialRouter.post('/posts', requireAuth, requireEmailVerified, rateLimit({ windowMs: 60 * 60 * 1000, limit: 10 }), upload, async (req, res) => {
+socialRouter.post('/posts', requireAuth, requireEmailVerified, persistentRateLimit('legacy-social-video', { windowMs: 60 * 60 * 1000, limit: 10 }), upload, async (req, res) => {
     const input = inputSchema.parse(req.body);
     if (!req.file)
         throw new HttpError(422, 'Select a video to upload.');

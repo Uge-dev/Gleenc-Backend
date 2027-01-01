@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { v2 as cloudinary } from "cloudinary";
 import { env } from "../config/env.js";
 
@@ -86,7 +87,7 @@ export function destroyCloudinaryAsset(publicId, resourceType = 'image') {
   configureCloudinary();
 
   cloudinary.uploader.destroy(publicId, { resource_type: resourceType }).catch((error) => {
-    console.error("Cloudinary delete failed:", error.message);
+    logOperationalError("cloudinary-delete-failed", error);
   });
 }
 

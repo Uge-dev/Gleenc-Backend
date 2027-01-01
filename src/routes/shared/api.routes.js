@@ -1,3 +1,4 @@
+import { persistentRateLimit } from "../../middleware/persistent-rate-limit.js";
 import { mediaAdmissionPolicy } from "../../shared/media-admission.js";
 import { deletionOrigin } from "../../shared/account-deletion-challenge.js";
 import { deliveryEvidenceRequired, deliveryEvidenceAccess } from '../../shared/delivery-evidence.js';
@@ -67,7 +68,7 @@ import {
 import { storeMedia } from "../../shared/media.js";
 import { cloudMediaUrl, PUBLIC_MEDIA_KINDS, withMediaFile } from "../../shared/media-file-storage.js";
 import {
-  getStorySettings, saveStorySettings, listStories, getStory, createStory, likeStory,
+  getStorySettings, saveStorySettings, listStories, getStory, storyMedia, createStory, likeStory,
   replyToStory, reshareStory, syncContacts, createSocialPost, socialFeed, viewStory, storyViewers, repostSocialPost, editSocialComment, inviteCollaborator, recordSocialShare,
   scheduledSocialPosts, cancelScheduledSocialPost, editScheduledSocialPost,
   likeSocialPost, saveSocialPost, savedSocialPosts, deleteSocialPost, getSocialPost, viewSocialPost,
@@ -183,7 +184,7 @@ const run = (fn) => async (req, res) => {
   if (!res.headersSent) res.json({ success: true, data: value });
 };
 const key = (req) => req.get("Idempotency-Key") || "";
-const authLimit = rateLimit({
+const authLimit = persistentRateLimit("v2-auth", {
   windowMs: 15 * 60000,
   limit: 20,
   standardHeaders: "draft-8",
@@ -219,19 +220,19 @@ sharedRouter.use((req, res, next) => {
 for(const [kind,route] of [['verification','verify-email'],['reset','reset-password']])sharedRouter.get('/auth/'+kind+'-link',(req,res)=>{
  const token=z.string().regex(/^[A-Za-z0-9_-]{32,256}$/).parse(req.query.token);
  const mobile='gleencexpo://'+route+'?token='+encodeURIComponent(token);
- const web=new URL('/'+route,env.frontendUrl);web.search=new URLSearchParams({token}).toString();
+ const web=process.env.ENABLE_LEGACY_WEB_ACCOUNT_LINKS==='true' ? new URL('/'+route,env.frontendUrl) : null; if(web) web.search=new URLSearchParams({token}).toString();
  const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  res.set({'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"});
- res.send(`<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gleenc account</title></head><body style="font-family:system-ui;padding:32px;max-width:520px;margin:auto"><h1>${kind==='verification'?'Verify your email':'Reset your password'}</h1><p>Choose where to complete this account action.</p><p><a href="${escape(mobile)}">Open Gleenc app</a></p><p><a href="${escape(web.toString())}">Continue on the website</a></p><p>This link does not complete verification until you confirm the action.</p></body></html>`);
+ res.send(`<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>GleencIt account</title></head><body style="font-family:system-ui;padding:32px;max-width:520px;margin:auto"><h1>${kind==='verification'?'Verify your email':'Reset your password'}</h1><p>Complete this account action in GleencIt.</p><p><a href="${escape(mobile)}">Open GleencIt</a></p>${req.query.dev==='1' ? `<p><a href="${escape(mobile.replace('gleencexpo:','gleencit-dev:'))}">Open GleencIt Dev</a></p>` : ''}${web ? `<p><a href="${escape(web.toString())}">Continue on the website</a></p>` : ''}<p>This link does not complete verification until you confirm the action.</p></body></html>`);
 });
 sharedRouter.get('/legal/:kind/page',(req,res)=>{
  const document=legalDocument(req.params.kind);if(!document)throw new HttpError(404,'Document not found.');
  const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  res.set({'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'});
- res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(document.title)} · Gleenc</title></head><body style="font-family:system-ui;line-height:1.7;max-width:760px;margin:40px auto;padding:0 24px;color:#171717"><header><h1>${escape(document.title)}</h1><p>${document.draft ? 'Draft for legal review · ' : ''}Effective ${escape(document.effectiveDate)} · Version ${escape(document.version)}</p><nav><a href="/api/v2/legal/privacy/page">Privacy</a> · <a href="/api/v2/legal/terms/page">Terms</a> · <a href="/api/v2/legal/community/page">Community</a> · <a href="/api/v2/legal/returns/page">Returns</a> · <a href="/api/v2/legal/copyright/page">Copyright</a></nav></header><main>${document.sections.map(([title,body])=>`<section><h2>${escape(title)}</h2><p>${escape(body)}</p></section>`).join('')}</main><footer>${document.supportEmail.includes('[legal review:') ? '<p>Official contact details pending legal review.</p>' : `<p>Contact: <a href="mailto:${escape(document.supportEmail)}">${escape(document.supportEmail)}</a></p>`}</footer></body></html>`);
+ res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(document.title)} · GleencIt</title></head><body style="font-family:system-ui;line-height:1.7;max-width:760px;margin:40px auto;padding:0 24px;color:#171717"><header><h1>${escape(document.title)}</h1><p>${document.draft ? 'Draft for legal review · ' : ''}Effective ${escape(document.effectiveDate)} · Version ${escape(document.version)}</p><nav><a href="/api/v2/legal/privacy/page">Privacy</a> · <a href="/api/v2/legal/terms/page">Terms</a> · <a href="/api/v2/legal/community/page">Community</a> · <a href="/api/v2/legal/returns/page">Returns</a> · <a href="/api/v2/legal/copyright/page">Copyright</a> · <a href="/api/v2/legal/child-safety/page">Child safety</a></nav></header><main>${document.sections.map(([title,body])=>`<section><h2>${escape(title)}</h2><p>${escape(body)}</p></section>`).join('')}</main><footer>${document.supportEmail.includes('[legal review:') ? '<p>Official contact details pending legal review.</p>' : `<p>Contact: <a href="mailto:${escape(document.supportEmail)}">${escape(document.supportEmail)}</a></p>`}</footer></body></html>`);
 });
 sharedRouter.get('/legal/:kind',run(req => {const document=legalDocument(req.params.kind);if(!document)throw new HttpError(404,'Policy not found.');return document;}));
-const copyrightNoticeLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false });
+const copyrightNoticeLimit = persistentRateLimit("copyright-notice", { windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false });
 sharedRouter.post('/copyright/notices', copyrightNoticeLimit, run(req => {
   const input = z.object({
     claimantName: z.string().trim().min(2).max(160),
@@ -256,6 +257,8 @@ sharedRouter.get(
   run(() => ({
     version: 2,
     termsVersion: TERMS_VERSION,
+    communitySafetyAvailable: true,
+    childSafetyContactConfigured: !!legalDocument("child-safety")?.contactConfigured,
     currency: "NGN",
     maxResharePercent: MAX_MARKUP_BPS / 100,
     maxOfferDiscountPercent: 20,
@@ -272,6 +275,7 @@ sharedRouter.get(
     deliveryEvidenceRequired: deliveryEvidenceRequired(),
     socialShareCountsAvailable: true,
     uploadSecurityMode: mediaAdmissionPolicy(env).securityMode,
+    protectedStoryMediaAvailable: true,
     uploadsAvailable: !mediaAdmissionPolicy(env).blockedInLive && (
       env.nodeEnv === 'test' ||
       !!process.env.CLAMAV_HOST ||
@@ -438,9 +442,10 @@ async function sendAsset(res, row, attachment = false, privateInline = false) {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "Cache-Control": attachment || privateInline ? "private, no-store" : "public, max-age=300",
+    "Referrer-Policy":"no-referrer",
   });
   const cloudUrl = PUBLIC_MEDIA_KINDS.has(row.kind) && cloudMediaUrl(row.public_url);
-  if (cloudUrl && !attachment) return res.redirect(302, cloudUrl);
+  if (cloudUrl && !attachment && !privateInline) return res.redirect(302, cloudUrl);
   if (attachment) res.attachment(row.name || "download");
   res.type(row.mime_type);
   await withMediaFile(row, target => new Promise((resolve, reject) => {
@@ -450,7 +455,7 @@ async function sendAsset(res, row, attachment = false, privateInline = false) {
 sharedRouter.get("/media/:id/public", (req, res) => {
   const row = db
     .prepare(
-      "SELECT m.* FROM shared_media m JOIN users u ON u.id=m.owner_id WHERE m.id=? AND m.scan_status='clean' AND u.is_active=1",
+      "SELECT m.* FROM shared_media m JOIN users u ON u.id=m.owner_id WHERE m.id=? AND m.scan_status='clean' AND u.is_active=1 AND m.access_scope NOT IN ('story','legacy_story') AND NOT EXISTS (SELECT 1 FROM shared_stories s WHERE s.media_id=m.id)",
     )
     .get(req.params.id);
   if (
@@ -465,7 +470,7 @@ sharedRouter.get('/social/feed',run(req => socialFeed(uid(req), req.query)));
 sharedRouter.get('/social/posts/:id',run(req => getSocialPost(uid(req), req.params.id)));
 // Public, short-lived receipt link. GET is read-only; POST requires possession of the optionally linked verified phone.
 sharedRouter.get('/delivery-admin/login', (req,res) => deliveryAdminLoginPage(res));
-const receiptLinkLimiter = rateLimit({ windowMs: 15*60000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+const receiptLinkLimiter = persistentRateLimit("receipt-link", { windowMs: 15*60000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
 sharedRouter.get('/delivery-response', receiptLinkLimiter, (req,res) => {
   try { receiptResponsePage(res, req.query.token, deliveryResponseView(req.query.token)); }
   catch (e) { deliveryPageError(res, e, '/'); }
@@ -492,8 +497,10 @@ sharedRouter.post('/delivery-response/answer', receiptLinkLimiter, async (req,re
   } catch (e) { deliveryPageError(res,e,'/api/v2/delivery-response?token='+encodeURIComponent(String(token || ''))); }
 });
 sharedRouter.use(requireAuth);
+sharedRouter.post("/reports",persistentRateLimit("community-report", {windowMs:60000,limit:30,standardHeaders:"draft-8",legacyHeaders:false,keyGenerator:req=>uid(req)||ipKeyGenerator(req.ip||"unknown")}),run(req=>report(uid(req),req.body)));
 sharedRouter.get('/stories',run(req => listStories(uid(req), req.query)));
 sharedRouter.get('/stories/:id',run(req => getStory(uid(req), req.params.id)));
+sharedRouter.get('/stories/:id/media',(req,res)=>sendAsset(res,storyMedia(uid(req),req.params.id),false,true));
 sharedRouter.post('/stories',run(req => createStory(uid(req), req.body)));
 sharedRouter.post('/stories/:id/view',run(req => viewStory(uid(req), req.params.id)));
 sharedRouter.get('/stories/:id/viewers',run(req => storyViewers(uid(req), req.params.id)));
@@ -727,7 +734,7 @@ sharedRouter.get("/media/:id/private", (req, res) => {
   const row = db
     .prepare("SELECT * FROM shared_media WHERE id=? AND scan_status='clean'")
     .get(req.params.id);
-  if (!row || (row.kind === "digital" && row.owner_id !== uid(req)))
+  if (!row || ["story","legacy_story"].includes(row.access_scope) || db.prepare("SELECT 1 FROM shared_stories WHERE media_id=? LIMIT 1").get(row.id) || (row.kind === "digital" && row.owner_id !== uid(req)))
     throw new HttpError(404, "Private media unavailable.");
   let access = row.owner_id === uid(req);
   if(['delivery_photo','delivery_video'].includes(row.kind)){
@@ -748,9 +755,11 @@ sharedRouter.get("/media/:id/private", (req, res) => {
       .all(uid(req), uid(req))
       .some((p) => {
         const details = parse(p.data_json);
-        return details.receiptId === row.id && (
+        const receipt=details.receiptId===row.id && (
           p.seller_id === uid(req) || p.status === 'confirmed' || details.progressStage === 'arrived'
         );
+        const proof=['evidence','receipt'].includes(row.kind) && details.proofId===row.id && !!details.deliveryClaimedAt;
+        return receipt || proof;
       });
   if (!access)
     access = db
@@ -787,22 +796,25 @@ function uploadSlot(req, res, next) {
       activeUploads--;
     }
   };
-  res.once("finish", release);
-  res.once("close", release);
+  req.releaseMediaUploadSlot = release;
+  const releaseIfIdle=()=>{if(!req.processingMediaUpload)release();};
+  res.once("finish", releaseIfIdle);
+  res.once("close", releaseIfIdle);
   next();
 }
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: mediaAdmissionPolicy(env).maxBytes, files: 1, fields: 4, parts: 6 },
+  limits: { fileSize: mediaAdmissionPolicy(env).maxBytes, files: 1, fields: 4, fieldSize: 256, parts: 6 },
 });
 sharedRouter.post(
   "/media",
-  rateLimit({ windowMs: 60000, limit: 10 }),
+  persistentRateLimit("v2-media-upload", { windowMs: 60000, limit: 10 }),
+  (req,res,next)=>{assertTerms(uid(req)); if(!req.is("multipart/form-data"))throw new HttpError(415,"Choose a multipart file upload."); next();},
   uploadSlot,
   upload.single("file"),
-  run((req) => {
-    assertTerms(uid(req));
-    return storeMedia(
+  run(async (req) => {
+    req.processingMediaUpload=true;
+    try { return await storeMedia(
       uid(req),
       req.file,
       z
@@ -827,7 +839,7 @@ sharedRouter.post(
       req.body.scope === 'story' && req.body.kind === 'video' && req.body.startSeconds !== undefined && req.body.durationSeconds !== undefined
         ? { startSeconds: z.coerce.number().min(0).parse(req.body.startSeconds), durationSeconds: z.coerce.number().min(5).max(90).parse(req.body.durationSeconds) }
         : {},
-    );
+    ); } finally { req.processingMediaUpload=false; req.releaseMediaUploadSlot?.(); }
   }),
 );
 sharedRouter.post(
@@ -983,11 +995,8 @@ sharedRouter.post(
     return result;
   }),
 );
-sharedRouter.put('/products/:id/comments/:commentId',run(req => editProductComment(req.auth, req.params.id, req.params.commentId, req.body?.body)));
-sharedRouter.post(
-  "/reports",
-  run((req) => report(uid(req), req.body)),
-);
+sharedRouter.put('/products/:id/comments/:commentId',run(req => {assertTerms(uid(req));return editProductComment(req.auth, req.params.id, req.params.commentId, req.body?.body);}));
+
 sharedRouter.post('/offers/preview',run(req=>{const {discountPercent,...selection}=req.body||{};return publicQuote(quoteSelection(uid(req),selection,{offer:false,previewDiscountPercent:z.number().min(0).max(20).parse(discountPercent)}));}));
 sharedRouter.post(
   "/offers",
@@ -1177,13 +1186,10 @@ sharedRouter.post(
 sharedRouter.post(
   "/wallet/withdrawals",
   authLimit,
-  run((req) =>
-    requestWithdrawal(
-      uid(req),
-      z.object({ amountKobo: z.number() }).strict().parse(req.body).amountKobo,
-      key(req),
-    ),
-  ),
+  run(req=>{
+    const input=z.object({amountKobo:z.number(),password:z.string().max(72).optional()}).strict().parse(req.body);
+    return requestWithdrawal(uid(req),input.amountKobo,key(req),input.password);
+  }),
 );
 sharedRouter.post(
   "/wallet/withdrawals/:id/verify",
@@ -1241,7 +1247,7 @@ sharedRouter.post('/admin/delivery-followups/:packageId/message', (req,res) => {
   }
 });
 
-sharedRouter.get('/admin/copyright/notices',run(req => db.prepare("SELECT * FROM shared_copyright_notices WHERE status='pending' ORDER BY created_at LIMIT ? OFFSET ?").all(page(req.query).limit,page(req.query).offset)));
+sharedRouter.get('/admin/copyright/notices',run(req => db.prepare("SELECT * FROM shared_copyright_notices WHERE status='pending' ORDER BY CASE WHEN reason='child_safety' THEN 0 ELSE 1 END,created_at LIMIT ? OFFSET ?").all(page(req.query).limit,page(req.query).offset)));
 sharedRouter.post('/admin/copyright/notices/:id/review',run(req => {
   const input = z.object({ decision: z.enum(['hide', 'reject']), note: z.string().trim().min(5).max(2000) }).strict().parse(req.body);
   return transaction(() => {

@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import { env } from "../config/env.js";
-import { db } from "../db/database.js";
+import { db, transaction } from "../db/database.js";
+import { ADMIN_ABSOLUTE_MS, bindStaffSession, staffSessionProof } from "./admin-mfa.js";
 import { createId } from "./ids.js";
 
 export const sessionCookieName = "gleank_session";
@@ -43,7 +44,8 @@ function clean(value, max = 500) {
 }
 
 export function createSession(userId, meta = {}) {
-  const userRole = db.prepare("SELECT role FROM users WHERE id = ?").get(userId)?.role;
+  const user=db.prepare("SELECT id,role,email,is_active,email_verified FROM users WHERE id=?").get(userId);
+  const userRole = user?.role;
   const portal = normalizePortal(meta.portal || sessionPortalForRole(userRole));
   if (!PORTAL_ROLES[portal].has(userRole)) {
     throw new Error("The account role does not match the requested login portal.");
@@ -51,7 +53,7 @@ export function createSession(userId, meta = {}) {
   const sessionId = createId("ses");
   const now = new Date().toISOString();
   const expiresAt = new Date(
-    Date.now() + env.sessionDays * 24 * 60 * 60 * 1_000,
+    Date.now() + (portal === "admin" ? ADMIN_ABSOLUTE_MS : env.sessionDays * 24 * 60 * 60 * 1_000),
   );
 
   const token = jwt.sign(
@@ -62,13 +64,14 @@ export function createSession(userId, meta = {}) {
     },
     env.jwtSecret,
     {
-      expiresIn: `${env.sessionDays}d`,
+      expiresIn: portal === "admin" ? "8h" : `${env.sessionDays}d`,
       algorithm: "HS256",
     issuer: "gleank-api",
       audience: `gleank-${portal}`,
     },
   );
 
+  const insert=()=>{
   db.prepare(`
     INSERT INTO sessions (
       id, user_id, token_hash, expires_at, user_agent, ip_address,
@@ -85,6 +88,12 @@ export function createSession(userId, meta = {}) {
     now,
   );
 
+  if(portal==='admin'){
+    if(!user?.is_active||!user.email_verified)throw new Error('Administrator account is not eligible.');
+    bindStaffSession(user,sessionId,meta.adminMfaProof);
+  }
+  };
+  if(portal==='admin')transaction(insert);else insert();
   return { id: sessionId, token, expiresAt };
 }
 
@@ -123,6 +132,15 @@ export function verifySessionToken(token, expectedPortal = "user") {
     return null;
   }
 
+  if(portal==='admin'){
+    const proof=staffSessionProof(session);
+    if(!proof){
+      db.prepare("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(new Date().toISOString(),session.session_id);
+      return null;
+    }
+    session.admin_mfa_verified_at=proof.verifiedAt;
+  }
+  if(Number.isFinite(Date.parse(session.last_password_change_at)) && Date.parse(session.last_password_change_at)>Date.parse(session.session_created_at))return null;
   db.prepare("UPDATE sessions SET last_used_at = ? WHERE id = ?").run(
     new Date().toISOString(),
     session.session_id,
@@ -196,3 +214,5 @@ export function sessionCookieOptions() {
     maxAge: env.sessionDays * 24 * 60 * 60 * 1_000,
   };
 }
+
+export function adminSessionCookieOptions(){return {...sessionCookieOptions(),sameSite:"strict",maxAge:ADMIN_ABSOLUTE_MS};}

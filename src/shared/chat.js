@@ -1,3 +1,4 @@
+import { storyVisible } from "./community-visibility.js";
 import { z } from "zod";
 import { db, transaction } from "../db/database.js";
 import { HttpError } from "../lib/http-error.js";
@@ -87,12 +88,16 @@ export function messageView(userId, row) {
     deleted = !!meta?.deleted_at;
   const album = db.prepare("SELECT album_id,position FROM shared_message_album_items WHERE message_id=?").get(row.id);
   const context = deleted ? null : parse(row.context_snapshot);
-  if (context?.kind === "story" && !context.expiresAt) {
-    const story = db.prepare("SELECT expires_at,caption,media_id FROM shared_stories WHERE id=? AND active=1").get(context.storyId);
-    context.expiresAt = story?.expires_at || "1970-01-01T00:00:00.000Z";
-    context.caption = story?.caption || "";
-    context.mediaKind = story ? db.prepare("SELECT kind FROM shared_media WHERE id=?").get(story.media_id)?.kind || "" : "";
+  if (context?.kind === "story") {
+    const story = db.prepare("SELECT * FROM shared_stories WHERE id=?").get(context.storyId || '');
+    const available = story && storyVisible(userId,story);
+    context.expiresAt = available ? story.expires_at : "1970-01-01T00:00:00.000Z";
+    context.caption = available ? story.caption : "";
+    context.mediaKind = available ? db.prepare("SELECT kind FROM shared_media WHERE id=?").get(story.media_id)?.kind || "" : "";
+    context.previewDataUrl = null;
+    context.previewUrl = available && context.mediaKind==='image' ? `/api/v2/stories/${story.id}/media` : null;
   }
+
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -127,7 +132,7 @@ export function messageView(userId, row) {
   };
 }
 export function conversationMessages(userId, key, query = {}) {
-  ownedConversation(userId, key);
+  const c = ownedConversation(userId, key);
   const p = page(query),
     settings = db
       .prepare(
@@ -149,6 +154,7 @@ export function conversationMessages(userId, key, query = {}) {
       p.offset,
     );
   return {
+    participant: chatPerson(other(c,userId)),
     messages: rows.reverse().map((r) => messageView(userId, r)),
     nextOffset: rows.length === p.limit ? p.offset + p.limit : null,
   };
@@ -301,8 +307,8 @@ export function sendChat(userId, key, raw, idempotencyKey) {
       };
     }
     if (data.storyId) {
-      const story = db.prepare("SELECT id,owner_id FROM shared_stories WHERE id=? AND active=1").get(data.storyId);
-      if (!story || story.owner_id !== targetId) throw new HttpError(422, "Story reply is no longer available.");
+      const story = db.prepare("SELECT * FROM shared_stories WHERE id=? AND active=1").get(data.storyId);
+      if (!story || story.owner_id !== targetId || !storyVisible(userId,story)) throw new HttpError(422, "Story reply is no longer available.");
       context = { kind: "story", storyId: story.id };
     }
     if (!data.body && !data.attachmentId && !context.kind)

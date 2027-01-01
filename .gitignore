@@ -7,12 +7,9 @@ uploads/*
 node_modules/
 coverage/
 
-# Local secrets and artifacts (Gleenc deployment)
+# Gleenc local publishing safeguards
 .env
 .env.*
-!.env.example
-!.env.production.example
-!.env.shared.example
 *.jks
 *.keystore
 *.p8
@@ -21,9 +18,14 @@ coverage/
 *.key
 *.mobileprovision
 *.sqlite*
+*.db
 *.apk
 *.aab
 *.ipa
 *.zip
+*.log
 .DS_Store
 node_modules/
+/data/
+/uploads/
+/uploads-mobile-test/

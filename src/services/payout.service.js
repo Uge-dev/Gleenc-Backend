@@ -1,3 +1,4 @@
+import { lockUsers } from '../shared/core.js';
 import { assertSettlementReady } from './fulfillment.service.js';
 import { db, transaction } from "../db/database.js";
 import { env } from "../config/env.js";
@@ -247,6 +248,14 @@ export function adminUpdatePayout(auth, payoutId, input = {}) {
   }
 
   transaction(() => {
+    lockUsers([payout.seller_id]);
+    const latest=db.prepare("SELECT * FROM payouts WHERE id=?").get(payout.id);
+    if(!latest || ["released","refunded"].includes(latest.status) || db.prepare("SELECT 1 FROM settlement_transfers WHERE payout_id=?").get(payout.id))
+      throw new HttpError(409,"Payout changed or transfer requires provider reconciliation.");
+    if(status==="eligible") {
+      if(db.prepare("SELECT 1 FROM shared_wallet_holds WHERE user_id=?").get(payout.seller_id))throw new HttpError(409,"Wallet is under financial review.");
+      assertSettlementReady(payout.order_id);
+    }
     db.prepare(`
       UPDATE payouts
       SET status = ?, hold_reason = ?, released_at = ?, updated_at = ?

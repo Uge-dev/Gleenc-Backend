@@ -1,12 +1,14 @@
 import fs from "node:fs/promises";
 import pg from "pg";
 import { parentPort, workerData } from "node:worker_threads";
+import { productionPostgresUrl } from "../config/infrastructure-security.js";
 
 const { Client } = pg;
 
 let client = null;
 
 function sslConfig(databaseUrl) {
+  if (process.env.NODE_ENV === "production") return { rejectUnauthorized: true };
   if (/sslmode=disable/i.test(databaseUrl)) return false;
 
   return {
@@ -17,6 +19,7 @@ function sslConfig(databaseUrl) {
 }
 
 function normalizeDatabaseUrl(databaseUrl) {
+  if (process.env.NODE_ENV === "production") return productionPostgresUrl(databaseUrl);
   return String(databaseUrl || "").replace(
     /sslmode=(prefer|require|verify-ca)(?=&|$)/i,
     "sslmode=verify-full",

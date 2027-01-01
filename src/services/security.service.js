@@ -1,3 +1,4 @@
+import { logOperationalError } from "../lib/operational-log.js";
 import { accountEvent } from "../shared/account-events.js";
 import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
@@ -61,10 +62,7 @@ function getMailFrom() {
 
 function queueSecurityEmail(label, send) {
   void send().catch((error) => {
-    console.error(
-      `[security-email:${label}]`,
-      error instanceof Error ? error.message : error,
-    );
+    logOperationalError("security-email-failed", error);
   });
 }
 

@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { isPaystackAuthorizationUrl } from "./paystack-url.js";
+import { verifyFinancialPassword, assertFinancialPasswordCurrent } from "./financial-password.js";
 import { assertWalletBalanced } from "./finance.js";
 import { paymentCallbackUrl, validateMobileReturnTarget } from "./mobile-payment-return.js";
 import { paymentReference, validPaystackReference } from "./paystack-reference.js";
@@ -11,21 +13,29 @@ import {
   ownedCheckout,
   checkoutView,
   completeCheckout,
+  checkoutParticipants,
   walletChange,
 } from "./checkout.js";
 import { queueLatePayment } from "./recovery.js";
-export async function providerRequest(route, body) {
+function assertProviderConfiguration() {
   if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
     throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
-  if (
-    env.isProduction &&
-    !env.paystackSecretKey.startsWith("sk_live_") &&
-    !(env.paystackMode === "test" && env.allowPaystackTestKeysInProduction)
-  )
-    throw new HttpError(503, "Live payment credentials are required.");
+  if (!["test", "live"].includes(env.paystackMode) ||
+      !env.paystackSecretKey.startsWith("sk_" + env.paystackMode + "_") ||
+      (env.isProduction && env.paystackMode === "test" && !env.allowPaystackTestKeysInProduction))
+    throw new HttpError(503, "Payment credentials do not match the configured environment.");
+  // Never forward payment secrets to an arbitrary domain, or follow redirects.
+  const base = env.paystackBaseUrl || "https://api.paystack.co";
+  if (base.replace(/\/$/, "") !== "https://api.paystack.co")
+    throw new HttpError(503, "Payment provider configuration is invalid.");
+  return base;
+}
+export async function providerRequest(route, body) {
+  const base=assertProviderConfiguration();
   let response;
   try {
-    response = await fetch((env.paystackBaseUrl || "https://api.paystack.co") + route, {
+    response = await fetch(base.replace(/\/$/, "") + route, {
+      redirect: "error",
       method: body ? "POST" : "GET",
       headers: { Authorization: "Bearer " + env.paystackSecretKey, "Content-Type": "application/json" },
       ...(body ? { body: json(body) } : {}), signal: AbortSignal.timeout(15000),
@@ -45,10 +55,52 @@ export async function providerRequest(route, body) {
   }
   return payload.data;
 }
+function matchesMoney(data, amount) {
+  const value = data?.amount;
+  return (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) &&
+    Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) === Number(amount) &&
+    data.currency === "NGN" && ["test","live"].includes(env.paystackMode) && data.domain === env.paystackMode;
+}
+function knownCharge(reference) {
+  const c = db.prepare("SELECT * FROM shared_checkouts WHERE reference=?").get(reference);
+  const topup = db.prepare("SELECT * FROM shared_topups WHERE reference=?").get(reference);
+  if (c && topup) throw new HttpError(409, "Payment reference is ambiguous.");
+  if (c && c.provider !== "paystack") throw new HttpError(409, "Reference is not a Paystack checkout.");
+  return { c, topup };
+}
+function hasChargeIncident(reference) {
+  return !!db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=? AND kind IN ('charge_reversed','charge_disputed')").get(reference);
+}
+// Keep an auditable exception, freeze outgoing funds, and never blindly debit
+// a previously credited wallet: the money may already have been spent.
+function recordIncident(reference, kind, targetId, users) {
+  const fresh = db.prepare("INSERT INTO shared_payment_incidents(reference,kind,target_id,created_at) VALUES(?,?,?,?) ON CONFLICT(reference,kind) DO NOTHING").run(reference,kind,targetId,now());
+  if (!fresh.changes) return;
+  for (const userId of new Set(users.filter(Boolean))) {
+    db.prepare("INSERT INTO shared_wallet_holds(user_id,reason,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason WHERE shared_wallet_holds.reason='seller_refund_liability'").run(userId,"Payment reversal or dispute requires finance reconciliation",now());
+    notify(userId,"payment",targetId,"",{status:"financial_review"});
+  }
+}
+function flagCharge(data, kind) {
+  const {c,topup}=knownCharge(String(data?.reference || ""));
+  if (!c && !topup) return false;
+  if (!matchesMoney(data,c ? c.total_kobo : topup.amount_kobo))
+    throw new HttpError(409,"Verified payment amount, currency or environment does not match.");
+  transaction(()=>{
+    const users=c ? [...checkoutParticipants(c),
+      ...db.prepare("SELECT seller_id AS user_id FROM shared_orders WHERE checkout_id=? UNION SELECT l.promoter_id AS user_id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id WHERE o.checkout_id=? AND l.promoter_id IS NOT NULL").all(c.id,c.id).map(r=>r.user_id)
+    ] : [topup.user_id];
+    lockUsers(users);
+    const current=knownCharge(data.reference);
+    if ((c && current.c?.id!==c.id) || (topup && current.topup?.id!==topup.id)) return;
+    recordIncident(data.reference,kind,c?.id || topup.id,users);
+    if(c) db.prepare("UPDATE shared_entitlements SET revoked_at=? WHERE revoked_at IS NULL AND line_id IN (SELECT l.id FROM shared_order_lines l JOIN shared_orders o ON o.id=l.order_id WHERE o.checkout_id=?)").run(now(),c.id);
+  });
+  return true;
+}
 export async function initializeCheckout(userId, checkoutId, returnTarget) {
   const target = validateMobileReturnTarget(returnTarget);
-  if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
-    throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
+  assertProviderConfiguration();
   const previous = ownedCheckout(userId, checkoutId);
   if (previous.provider === 'paystack' && previous.status === 'initializing' && !previous.authorization_url && !validPaystackReference(previous.reference)) {
     // Only repair an old incompatible reference after Paystack confirms no
@@ -60,6 +112,8 @@ export async function initializeCheckout(userId, checkoutId, returnTarget) {
     const r = ownedCheckout(userId, checkoutId);
     if (r.provider !== "paystack")
       throw new HttpError(422, "Use wallet payment for this checkout.");
+    if (hasChargeIncident(r.reference)) throw new HttpError(409, "Payment is under financial review.");
+    if (!["ready","failed","initializing","pending","paid"].includes(r.status)) throw new HttpError(409, "This checkout is no longer payable.");
     if (
       r.authorization_url ||
       r.status === "paid" ||
@@ -87,12 +141,12 @@ export async function initializeCheckout(userId, checkoutId, returnTarget) {
     });
     if (
       payment.reference !== c.reference ||
-      !/^https:\/\//.test(payment.authorization_url || "")
+      !isPaystackAuthorizationUrl(payment.authorization_url)
     )
       throw new HttpError(502, "Provider checkout response is invalid.");
     db.prepare(
-      "UPDATE shared_checkouts SET authorization_url=?,status='pending' WHERE id=? AND status='initializing'",
-    ).run(payment.authorization_url, c.id);
+      "UPDATE shared_checkouts SET authorization_url=?,status='pending' WHERE id=? AND reference=? AND status='initializing'",
+    ).run(payment.authorization_url, c.id, c.reference);
   } catch (error) {
     // The provider may have initialized before a timeout. Preserve the reference;
     // never release reserved inventory or create a new charge automatically.
@@ -103,47 +157,29 @@ export async function initializeCheckout(userId, checkoutId, returnTarget) {
   return checkoutView(ownedCheckout(userId, c.id));
 }
 export function applyCharge(data) {
-  const c = db
-    .prepare("SELECT * FROM shared_checkouts WHERE reference=?")
-    .get(String(data?.reference || ""));
-  const topup = c
-    ? null
-    : db
-        .prepare("SELECT * FROM shared_topups WHERE reference=?")
-        .get(String(data?.reference || ""));
+  const {c,topup}=knownCharge(String(data?.reference || ""));
   if (!c && !topup) return false;
-  const expected = c ? Number(c.total_kobo) : Number(topup.amount_kobo);
-  if (
-    data.status !== "success" ||
-    data.currency !== "NGN" ||
-    Number(data.amount) !== expected ||
-    (env.isProduction &&
-      data.domain !==
-        (env.paystackMode === "test" && env.allowPaystackTestKeysInProduction
-          ? "test"
-          : "live"))
-  )
-    throw new HttpError(
-      409,
-      "Verified payment amount, currency or environment does not match.",
-    );
+  const expected = Number(c ? c.total_kobo : topup.amount_kobo);
+  if (data.status !== "success" || !matchesMoney(data,expected))
+    throw new HttpError(409,"Verified payment amount, currency or environment does not match.");
   transaction(() => {
-    lockUsers([c?.buyer_id || topup.user_id]);
+    lockUsers(c ? checkoutParticipants(c) : [topup.user_id]);
+    const current=knownCharge(data.reference);
+    if ((c && current.c?.id!==c.id) || (topup && current.topup?.id!==topup.id)) return;
+    // A reversed or disputed payment cannot be automatically settled by a
+    // delayed success notification. Finance must resolve it first.
+    if (hasChargeIncident(data.reference)) return;
     if (c) {
+      if (["paid","refunded"].includes(current.c.status)) return;
       completeCheckout(c.id);
-      const current = db
-        .prepare("SELECT * FROM shared_checkouts WHERE id=?")
-        .get(c.id);
-      if (current.status === "refund_required") queueLatePayment(current);
+      const fresh = db.prepare("SELECT * FROM shared_checkouts WHERE id=?").get(c.id);
+      if (fresh.status === "refund_required") queueLatePayment(fresh);
     } else {
-      const current = db
-        .prepare("SELECT * FROM shared_topups WHERE id=?")
-        .get(topup.id);
-      if (current.status === "paid") return;
+      if (current.topup.status === "paid") return;
+      if (!["pending","initializing","failed"].includes(current.topup.status))
+        throw new HttpError(409,"Top-up is not payable.");
       walletChange(topup.user_id, "available", expected, "topup:" + topup.id);
-      db.prepare("UPDATE shared_topups SET status='paid' WHERE id=?").run(
-        topup.id,
-      );
+      db.prepare("UPDATE shared_topups SET status='paid',authorization_url='' WHERE id=?").run(topup.id);
       notify(topup.user_id, "wallet", topup.id, "", { amountKobo: expected });
     }
   });
@@ -151,6 +187,7 @@ export function applyCharge(data) {
 }
 export async function verifyCheckout(userId, checkoutId) {
   const c = ownedCheckout(userId, checkoutId);
+  if (c.provider !== "paystack") throw new HttpError(422,"Use wallet payment for this checkout.");
   let data;
   try { data = await providerRequest('/transaction/verify/' + encodeURIComponent(c.reference)); }
   catch (error) {
@@ -163,32 +200,16 @@ export async function verifyCheckout(userId, checkoutId) {
   if (data.reference !== c.reference)
     throw new HttpError(409, "Provider reference mismatch.");
   if (data.status === "success") applyCharge(data);
-  else if (data.status === "reversed" && c.status === "paid") {
-    transaction(() => {
-      lockUsers([userId]);
-      for (const o of db
-        .prepare("SELECT seller_id,id FROM shared_orders WHERE checkout_id=?")
-        .all(c.id)) {
-        for (const who of [o.seller_id, userId])
-          db.prepare(
-            "INSERT INTO shared_wallet_holds(user_id,reason,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING",
-          ).run(who, "Payment reversal requires finance reconciliation", now());
-        db.prepare(
-          "UPDATE shared_entitlements SET revoked_at=? WHERE line_id IN (SELECT id FROM shared_order_lines WHERE order_id=?)",
-        ).run(now(), o.id);
-      }
-      notify(userId, "payment", c.id, "", { status: "reversed_review" });
-    });
-  } else if (["failed", "abandoned", "reversed"].includes(data.status))
+  else if (data.status === "reversed") flagCharge(data,"charge_reversed");
+  else if (["failed", "abandoned"].includes(data.status) && matchesMoney(data,c.total_kobo))
     db.prepare(
-      "UPDATE shared_checkouts SET status='failed',authorization_url='' WHERE id=? AND status NOT IN ('paid','cancelled','expired','refund_required')",
-    ).run(c.id);
+      "UPDATE shared_checkouts SET status='failed',authorization_url='' WHERE id=? AND reference=? AND status IN ('ready','initializing','pending','failed')",
+    ).run(c.id,c.reference);
   return checkoutView(ownedCheckout(userId, c.id));
 }
 export async function createTopup(userId, amountKobo, key, returnTarget) {
   const target = validateMobileReturnTarget(returnTarget);
-  if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
-    throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
+  assertProviderConfiguration();
   money.min(10000).parse(amountKobo);
   z.string()
     .min(8)
@@ -207,6 +228,7 @@ export async function createTopup(userId, amountKobo, key, returnTarget) {
     if (old) {
       if (Number(old.amount_kobo) !== amountKobo)
         throw new HttpError(409, "This key was used for another amount.");
+      if (hasChargeIncident(old.reference)) return old;
       if (old.status === 'failed' && !old.authorization_url) {
         db.prepare("UPDATE shared_topups SET status='initializing',reference=?,mobile_return_target=? WHERE id=?").run(validPaystackReference(old.reference) ? old.reference : paymentReference('TOP'), target, old.id);
         return { ...db.prepare('SELECT * FROM shared_topups WHERE id=?').get(old.id), start: true };
@@ -235,11 +257,11 @@ export async function createTopup(userId, amountKobo, key, returnTarget) {
       if (error.providerRejected) db.prepare("UPDATE shared_topups SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(row.id, row.reference);
       throw error;
     }
-    if (data.reference !== row.reference || !/^https:\/\//.test(data.authorization_url || ''))
+    if (data.reference !== row.reference || !isPaystackAuthorizationUrl(data.authorization_url))
       throw new HttpError(502, "Invalid top-up reference.");
     db.prepare(
-      "UPDATE shared_topups SET authorization_url=?,status='pending' WHERE id=?",
-    ).run(data.authorization_url, row.id);
+      "UPDATE shared_topups SET authorization_url=?,status='pending' WHERE id=? AND reference=? AND status='initializing'",
+    ).run(data.authorization_url, row.id, row.reference);
     row = db.prepare("SELECT * FROM shared_topups WHERE id=?").get(row.id);
   }
   return {
@@ -247,7 +269,8 @@ export async function createTopup(userId, amountKobo, key, returnTarget) {
     reference: row.reference,
     amountKobo: Number(row.amount_kobo),
     status: row.status,
-    authorizationUrl: row.authorization_url,
+    paymentUnderReview: hasChargeIncident(row.reference),
+    authorizationUrl: ["initializing","pending"].includes(row.status) && !hasChargeIncident(row.reference) && isPaystackAuthorizationUrl(row.authorization_url) ? row.authorization_url : null,
     mobileReturnTarget: row.mobile_return_target || null,
   };
 }
@@ -264,11 +287,11 @@ export async function verifyTopup(userId, topupId) {
     .prepare("SELECT * FROM shared_topups WHERE id=? AND user_id=?")
     .get(topupId, userId);
   if (!row) throw new HttpError(404, "Top-up not found.");
-  // A paid record is already reconciled; history recovery needs no second credit.
-  if (row.status === "paid") return { id: row.id, status: "paid" };
+  // Explicit verification also checks previously credited payments for reversal.
   let data;
   try { data = await providerRequest('/transaction/verify/' + encodeURIComponent(row.reference)); }
   catch (error) {
+    if (row.status === "paid") return {id:row.id,status:"paid"};
     if (error.providerMissing && !validPaystackReference(row.reference) && row.status === 'initializing' && !row.authorization_url) {
       db.prepare("UPDATE shared_topups SET status='failed' WHERE id=? AND reference=? AND status='initializing' AND authorization_url=''").run(row.id, row.reference);
       return { id: row.id, status: 'failed' };
@@ -278,23 +301,31 @@ export async function verifyTopup(userId, topupId) {
   if (data.reference !== row.reference)
     throw new HttpError(409, "Reference mismatch.");
   if (data.status === "success") applyCharge(data);
-  else if (['failed','abandoned','reversed'].includes(data.status)) db.prepare("UPDATE shared_topups SET status='failed',authorization_url='' WHERE id=? AND status<>'paid'").run(row.id);
+  else if (data.status === 'reversed') flagCharge(data,'charge_reversed');
+  else if (['failed','abandoned'].includes(data.status) && matchesMoney(data,row.amount_kobo)) db.prepare("UPDATE shared_topups SET status='failed',authorization_url='' WHERE id=? AND reference=? AND status IN ('pending','initializing','failed')").run(row.id,row.reference);
   return {
     id: row.id,
+    paymentUnderReview: hasChargeIncident(row.reference),
     status: db
       .prepare("SELECT status FROM shared_topups WHERE id=?")
       .get(row.id).status,
   };
 }
-export async function requestWithdrawal(userId, amountKobo, key) {
-  if (env.paymentProvider !== "paystack" || !env.paystackSecretKey)
-    throw new HttpError(503, "Payments are temporarily unavailable. Try again later.");
+export async function requestWithdrawal(userId, amountKobo, key, password) {
+  assertProviderConfiguration();
   money.min(10000).parse(amountKobo);
   z.string()
     .min(8)
     .max(100)
     .regex(/^[A-Za-z0-9_-]+$/)
     .parse(key);
+  // Existing retries are read-only and do not require another password guess.
+  const existing=db.prepare("SELECT * FROM shared_transfers WHERE user_id=? AND idempotency_key=?").get(userId,key);
+  if(existing) {
+    if(Number(existing.amount_kobo)!==amountKobo)throw new HttpError(409,"This key was used for another withdrawal.");
+    return withdrawalView(existing);
+  }
+  const verifiedHash=(env.paystackMode==="live" || password!==undefined) ? await verifyFinancialPassword(userId,password) : null;
   const row = transaction(() => {
     lockUsers([userId]);
     const old = db
@@ -307,6 +338,8 @@ export async function requestWithdrawal(userId, amountKobo, key) {
         throw new HttpError(409, "This key was used for another withdrawal.");
       return old;
     }
+    if(verifiedHash)assertFinancialPasswordCurrent(userId,verifiedHash);
+    else if(!db.prepare("SELECT 1 FROM users WHERE id=? AND is_active=1").get(userId))throw new HttpError(403,"Account not available.");
     const bank = db
       .prepare("SELECT * FROM commerce_payout_recipients WHERE user_id=?")
       .get(userId);
@@ -323,6 +356,8 @@ export async function requestWithdrawal(userId, amountKobo, key) {
         .get(userId)
     )
       throw new HttpError(403, "Withdrawals are paused for financial review.");
+    if(db.prepare("SELECT 1 FROM shared_payout_account_changes WHERE user_id=? AND payout_not_before>?").get(userId,now()))
+      throw new HttpError(409,"Payouts are temporarily paused after a bank account change.");
     assertWalletBalanced(userId);
     const transferId = id("withdrawal");
     walletChange(userId, "available", -amountKobo, "withdraw:" + transferId);
@@ -347,15 +382,14 @@ export async function requestWithdrawal(userId, amountKobo, key) {
   // Reconcile first after retries: the same reference may have reached Paystack.
   if (row.status === "pending" && row.start) {
     try {
-      const data = await providerRequest("/transfer", {
+      await providerRequest("/transfer", {
         source: "balance",
         currency: "NGN",
         amount: Number(row.amount_kobo),
         reference: row.reference,
         recipient: row.recipient_code,
       });
-      if (data.status === "success")
-        applyWithdrawal({ ...data, currency: data.currency || "NGN" });
+      // A submission response is not settlement proof. Verify separately.
     } catch {
       /* Unknown provider outcome remains reserved for verification. */
     }
@@ -378,8 +412,7 @@ export function applyWithdrawal(data) {
     .get(String(data?.reference || ""));
   if (!row) return false;
   if (
-    Number(data.amount) !== Number(row.amount_kobo) ||
-    data.currency !== "NGN" ||
+    !matchesMoney(data,row.amount_kobo) ||
     data.recipient?.recipient_code !== row.recipient_code
   )
     throw new HttpError(409, "Payout beneficiary or amount mismatch.");
@@ -388,6 +421,10 @@ export function applyWithdrawal(data) {
     const current = db
       .prepare("SELECT * FROM shared_transfers WHERE id=?")
       .get(row.id);
+    if (["failed","reversed"].includes(current.status) && data.status === "success") {
+      recordIncident(row.reference,"transfer_conflict",row.id,[row.user_id]);
+      return;
+    }
     if (
       ["failed", "reversed"].includes(current.status) ||
       (current.status === "success" && data.status !== "reversed")
@@ -429,35 +466,33 @@ export async function verifyWithdrawal(userId, key) {
   );
 }
 export async function sharedWebhook({ rawBody, body, signature }) {
-  const ref = String(body?.data?.reference || "");
-  const charge =
-    body?.event === "charge.success" &&
-    (db.prepare("SELECT id FROM shared_checkouts WHERE reference=?").get(ref) ||
-      db.prepare("SELECT id FROM shared_topups WHERE reference=?").get(ref));
-  const transfer =
-    String(body?.event || "").startsWith("transfer.") &&
-    db.prepare("SELECT id FROM shared_transfers WHERE reference=?").get(ref);
-  if (!charge && !transfer) return false;
-  if (
-    !Buffer.isBuffer(rawBody) ||
-    !env.paystackSecretKey ||
-    !/^[a-f0-9]{128}$/i.test(signature || "")
-  )
+  if (!Buffer.isBuffer(rawBody) || !env.paystackSecretKey || !/^[a-f0-9]{128}$/i.test(signature || ""))
     throw new HttpError(401, "Invalid payment signature.");
-  const computed = crypto
-    .createHmac("sha512", env.paystackSecretKey)
-    .update(rawBody)
-    .digest();
-  if (!crypto.timingSafeEqual(computed, Buffer.from(signature, "hex")))
-    throw new HttpError(401, "Invalid payment signature.");
-  // Query canonical provider data, not a mobile callback or webhook metadata.
-  const data = await providerRequest(
-    (charge ? "/transaction/verify/" : "/transfer/verify/") +
-      encodeURIComponent(ref),
-  );
-  if (data.reference !== ref)
-    throw new HttpError(409, "Provider reference mismatch.");
-  if (charge) applyCharge(data);
-  else applyWithdrawal(data);
+  const computed = crypto.createHmac("sha512",env.paystackSecretKey).update(rawBody).digest();
+  if (!crypto.timingSafeEqual(computed,Buffer.from(signature,"hex")))
+    throw new HttpError(401,"Invalid payment signature.");
+  const event=String(body?.event || "");
+  const dispute=event.startsWith("charge.dispute.");
+  const ref=String((dispute ? body?.data?.transaction?.reference : body?.data?.reference) || "");
+  const {c,topup}=knownCharge(ref);
+  const transfer=db.prepare("SELECT id FROM shared_transfers WHERE reference=?").get(ref);
+  if (!c && !topup && !transfer) return false;
+  // Known shared references must never fall through to the legacy handlers.
+  if (c || topup) {
+    if (!["charge.success","charge.reversed","charge.dispute.create","charge.dispute.remind","charge.dispute.resolve"].includes(event)) return true;
+    const data=await providerRequest("/transaction/verify/"+encodeURIComponent(ref));
+    if(data.reference!==ref) throw new HttpError(409,"Provider reference mismatch.");
+    if(data.status==="reversed") flagCharge(data,"charge_reversed");
+    else if(dispute) flagCharge(data,"charge_disputed"); // resolution requires manual finance review
+    else if(event==="charge.reversed")throw new HttpError(409,"Payment reversal is awaiting provider confirmation.");
+    else if(data.status==="success") applyCharge(data);
+    else throw new HttpError(409,"Provider payment is not verified.");
+  } else if (event.startsWith("transfer.")) {
+    const data=await providerRequest("/transfer/verify/"+encodeURIComponent(ref));
+    if(data.reference!==ref) throw new HttpError(409,"Provider reference mismatch.");
+    if(event==="transfer.reversed" && data.status!=="reversed")throw new HttpError(409,"Transfer reversal is awaiting provider confirmation.");
+    if(event==="transfer.success" && !["success","reversed"].includes(data.status))throw new HttpError(409,"Transfer success is awaiting provider confirmation.");
+    applyWithdrawal(data);
+  }
   return true;
 }

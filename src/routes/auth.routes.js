@@ -1,3 +1,4 @@
+import { persistentRateLimit } from "../middleware/persistent-rate-limit.js";
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import {
@@ -43,28 +44,28 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const loginLimiter = rateLimit({
+const loginLimiter = persistentRateLimit("legacy-login", {
   windowMs: 15 * 60 * 1_000,
   limit: 20,
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
 
-const registerLimiter = rateLimit({
+const registerLimiter = persistentRateLimit("legacy-register", {
   windowMs: 60 * 60 * 1_000,
   limit: 20,
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
 
-const emailVerificationLimiter = rateLimit({
+const emailVerificationLimiter = persistentRateLimit("legacy-email-verify", {
   windowMs: 15 * 60 * 1_000,
   limit: 12,
   standardHeaders: "draft-8",
   legacyHeaders: false,
 });
 
-const passwordResetLimiter = rateLimit({
+const passwordResetLimiter = persistentRateLimit("legacy-password-reset", {
   windowMs: 60 * 60 * 1_000,
   limit: 8,
   standardHeaders: "draft-8",

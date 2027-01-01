@@ -23,6 +23,7 @@ import {
 import { productRow, publicProduct } from "./catalogue.js";
 import { quoteSelection, publicQuote } from "./checkout.js";
 import { directConversation, sendChat } from "./chat.js";
+import { activeAccount, blockedBetween, storyVisible, socialVisible } from "./community-visibility.js";
 import { productInteraction } from "../services/interaction.service.js";
 export function person(userId,viewerId="") {
   const u = assertUser(userId),
@@ -32,12 +33,8 @@ export function person(userId,viewerId="") {
     p = db
       .prepare("SELECT data_json FROM shared_profiles WHERE user_id=?")
       .get(userId);
-  const privacy = db.prepare('SELECT hidden_users_json,close_friends_json FROM shared_story_privacy WHERE user_id=?').get(userId);
-  const hidden = parse(privacy?.hidden_users_json, []);
-  const closeFriends = parse(privacy?.close_friends_json, []);
   const followed = !!(viewerId && db.prepare("SELECT 1 FROM shared_follows WHERE user_id=? AND target_id=?").get(viewerId,userId));
-  const contact = !!(viewerId && db.prepare("SELECT 1 FROM shared_contacts a JOIN shared_contacts b ON b.owner_id=a.contact_id AND b.contact_id=a.owner_id JOIN users v ON v.id=a.owner_id JOIN users t ON t.id=a.contact_id WHERE a.owner_id=? AND a.contact_id=? AND v.phone_verified=1 AND t.phone_verified=1").get(viewerId,userId));
-  const visibleStories = hidden.includes(viewerId) && viewerId !== userId ? [] : db.prepare('SELECT id,audience FROM shared_stories WHERE owner_id=? AND active=1 AND expires_at>?').all(userId, now()).filter(story => viewerId === userId || story.audience === 'everyone' || story.audience === 'followers' && followed || story.audience === 'contacts' && contact || story.audience === 'followers_contacts' && (followed || contact) || story.audience === 'close_friends' && closeFriends.includes(viewerId));
+  const visibleStories = db.prepare('SELECT * FROM shared_stories WHERE owner_id=? AND active=1 AND expires_at>?').all(userId,now()).filter(row=>storyVisible(viewerId,row));
   const hasStory = visibleStories.length > 0;
   const hasUnseenStory = viewerId !== userId && visibleStories.some(story => !db.prepare('SELECT 1 FROM shared_story_views WHERE story_id=? AND user_id=?').get(story.id, viewerId));
   return {
@@ -371,69 +368,63 @@ export function answerOffer(userId, key, raw) {
   });
 }
 export function report(userId, body) {
-  const data = z
-    .object({
-      kind: z.enum([
-        "product",
-        "post",
-        "account",
-        "comment",
-        "review",
-        "message",
-      ]),
-      targetId: identifier,
-      reason: z.enum([
-        "spam",
-        "fraud",
-        "harassment",
-        "unsafe",
-        "copyright",
-        "other",
-      ]),
-      details: z.string().trim().max(2000).default(""),
-    })
-    .strict()
-    .parse(body);
-  let target;
-  if (data.kind === "product") target = productRow(data.targetId, userId);
-  else if (data.kind === "account") target = assertUser(data.targetId);
-  else if (data.kind === "post")
-    target = db
-      .prepare("SELECT id FROM shared_posts WHERE id=? UNION SELECT id FROM shared_social_posts WHERE id=?")
-      .get(data.targetId, data.targetId);
-  else if (data.kind === "comment")
-    target = db
-      .prepare("SELECT id FROM product_comments WHERE id=? UNION SELECT id FROM shared_social_comments WHERE id=?")
-      .get(data.targetId, data.targetId);
-  else if (data.kind === "review")
-    target = db
-      .prepare("SELECT id FROM shared_reviews WHERE id=?")
-      .get(data.targetId);
-  else
-    target = db
-      .prepare(
-        "SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=? AND (c.buyer_id=? OR c.seller_id=?)",
-      )
-      .get(data.targetId, userId, userId);
-  if (!target) throw new HttpError(404, "Content not found.");
-  const old = db
-    .prepare(
-      "SELECT id FROM shared_reports WHERE user_id=? AND kind=? AND target_id=?",
-    )
-    .get(userId, data.kind, data.targetId);
-  const key = old?.id || id("report");
-  db.prepare(
-    "INSERT INTO shared_reports(id,user_id,kind,target_id,reason,details,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,kind,target_id) DO NOTHING",
-  ).run(
-    key,
-    userId,
-    data.kind,
-    data.targetId,
-    data.reason,
-    data.details,
-    now(),
-  );
-  return { id: key, status: "pending" };
+  assertUser(userId);
+  const data = z.object({
+    kind: z.enum(['product','post','account','comment','review','message','story']),
+    targetId: identifier,
+    reason: z.enum(['spam','fraud','harassment','unsafe','copyright','other','child_safety','sexual_content','hate','violence']),
+    details: z.string().trim().max(2000).default(''),
+  }).strict().parse(body);
+  return transaction(() => {
+    lockUsers([userId]);
+    // Retrying a previous report does not duplicate or reopen it. A newly
+    // disclosed child-safety concern can escalate a previous ordinary report.
+    const old = db.prepare('SELECT * FROM shared_reports WHERE user_id=? AND kind=? AND target_id=?').get(userId,data.kind,data.targetId);
+    if (old && (data.reason !== 'child_safety' || old.reason === 'child_safety')) return {id:old.id,status:old.status};
+    const visibleAuthor = uid => activeAccount(uid) && !blockedBetween(userId,uid);
+    let owner;
+    switch (data.kind) {
+      case 'account': owner = assertUser(data.targetId).id; break;
+      case 'product': owner = productRow(data.targetId,userId).owner_id; break;
+      case 'story': {
+        const row = db.prepare('SELECT * FROM shared_stories WHERE id=?').get(data.targetId);
+        if (storyVisible(userId,row)) owner=row.owner_id;
+        break;
+      }
+      case 'post': {
+        const social = db.prepare('SELECT * FROM shared_social_posts WHERE id=?').get(data.targetId);
+        const product = db.prepare('SELECT * FROM shared_posts WHERE id=? AND active=1').get(data.targetId);
+        if (social && !product && socialVisible(userId,social)) owner=social.author_id;
+        if (product && !social && visibleAuthor(product.author_id)) { productRow(product.product_id,userId); owner=product.author_id; }
+        break;
+      }
+      case 'comment': {
+        const social = db.prepare('SELECT * FROM shared_social_comments WHERE id=? AND deleted_at IS NULL').get(data.targetId);
+        const product = db.prepare('SELECT * FROM product_comments WHERE id=? AND is_deleted=0').get(data.targetId);
+        if (social && !product && visibleAuthor(social.user_id) && socialVisible(userId,db.prepare('SELECT * FROM shared_social_posts WHERE id=?').get(social.post_id))) owner=social.user_id;
+        if (product && !social && visibleAuthor(product.user_id)) { productRow(product.product_id,userId); owner=product.user_id; }
+        break;
+      }
+      case 'review': {
+        const row=db.prepare('SELECT * FROM shared_reviews WHERE id=? AND deleted_at IS NULL').get(data.targetId);
+        if (row && visibleAuthor(row.user_id)) { productRow(row.product_id,userId); owner=row.user_id; }
+        break;
+      }
+      case 'message': {
+        const row=db.prepare('SELECT m.sender_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=? AND (c.buyer_id=? OR c.seller_id=?)').get(data.targetId,userId,userId);
+        owner=row?.sender_id;
+        break;
+      }
+    }
+    if (!owner && !old) throw new HttpError(404,'Content not found.');
+    if (owner === userId) throw new HttpError(422,'Choose another account or content to report.');
+    const recent=Number(db.prepare('SELECT COUNT(*) AS n FROM shared_reports WHERE user_id=? AND created_at>?').get(userId,new Date(Date.now()-3600000).toISOString()).n);
+    if (recent>=60 && data.reason!=='child_safety') throw new HttpError(429,'Too many reports. Please try again later.');
+    const key=old?.id || id('report');
+    if(old) db.prepare("UPDATE shared_reports SET reason=?,details=?,status='pending',resolution='',created_at=? WHERE id=?").run(data.reason,data.details,now(),key);
+    else db.prepare('INSERT INTO shared_reports(id,user_id,kind,target_id,reason,details,created_at) VALUES(?,?,?,?,?,?,?)').run(key,userId,data.kind,data.targetId,data.reason,data.details,now());
+    return {id:key,status:'pending'};
+  });
 }
 const legacyNotificationExclusion = `NOT EXISTS(SELECT 1 FROM shared_notifications s WHERE s.user_id=n.user_id AND n.action_path='/products/' || s.target_id AND ((n.type='like' AND s.kind='like') OR (n.type='product' AND s.kind='comment')))`;
 export function notificationFeed(userId, query = {}) {

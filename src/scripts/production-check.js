@@ -1,108 +1,70 @@
-import "dotenv/config";
+import 'dotenv/config';
+import { assertProductionSecurity } from '../config/infrastructure-security.js';
+import { pathToFileURL } from 'node:url';
 
-const errors = [];
-const warnings = [];
-const canonicalFrontendUrl = "https://beta.gleenc.com";
+const canonicalFrontend = 'https://beta.gleenc.com';
+const betaDatabase = 'gleenc_mobile_beta_20261222';
+const enabled = value => ['true','1','yes','on'].includes(String(value || '').toLowerCase());
+const httpsOrigin = value => {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash;
+  } catch { return false; }
+};
+const normalize = value => String(value || '').trim().replace(/\/+$/, '');
 
-function normalizeUrl(value) {
-  return String(value || "").trim().replace(/\/+$/, "");
-}
-
-function requireValue(name) {
-  if (!process.env[name]) {
-    errors.push(`${name} is required.`);
+export function deploymentReadiness(config, mode) {
+  const errors = [], warnings = [];
+  const requireValue = name => { if (!config[name]?.trim()) errors.push(name + ' is required.'); };
+  if (!['beta','live'].includes(mode)) return {errors:['Specify --beta or --live explicitly.'],warnings};
+  if (config.NODE_ENV !== 'production') errors.push('NODE_ENV must be production on Render.');
+  try { assertProductionSecurity(config); } catch (error) { errors.push(error.message); }
+  if (normalize(config.FRONTEND_URL) !== canonicalFrontend) errors.push('FRONTEND_URL must be the configured canonical HTTPS web origin.');
+  const origins = ['CORS_ORIGINS','FRONTEND_URLS'].flatMap(name => String(config[name] || '').split(',')).map(normalize).filter(Boolean);
+  if (origins.some(origin => origin !== canonicalFrontend)) errors.push('Remove unapproved production CORS origins.');
+  if (String(config.JWT_SECRET || '').length < 48) warnings.push('Use a persistent randomly generated JWT_SECRET of at least 48 characters; rotating it signs out existing sessions.');
+  if (config.DATABASE_PROVIDER !== 'postgres') errors.push('DATABASE_PROVIDER must be postgres.');
+  try {
+    const url = new URL(config.DATABASE_URL);
+    const database = decodeURIComponent(url.pathname.slice(1));
+    if (!url.hostname || ['localhost','127.0.0.1','[::1]'].includes(url.hostname)) errors.push('DATABASE_URL must point to the hosted database.');
+    if (mode === 'beta' && database !== betaDatabase) errors.push('The funded beta deployment must use the isolated mobile beta database.');
+    if (mode === 'live' && database === betaDatabase) errors.push('Never use the synthetic-credit beta database for live payments.');
+    if (url.searchParams.get('sslmode') !== 'verify-full') warnings.push('Prefer sslmode=verify-full; runtime enforces certificate verification.');
+  } catch { errors.push('DATABASE_URL must be a valid hosted PostgreSQL URL.'); }
+  if (config.STORAGE_PROVIDER !== 'cloudinary') errors.push('STORAGE_PROVIDER must be cloudinary.');
+  for (const name of ['CLOUDINARY_CLOUD_NAME','CLOUDINARY_API_KEY','CLOUDINARY_API_SECRET']) requireValue(name);
+  if (!/^[0-9a-f]{64}$/i.test(config.SHARED_MEDIA_ENCRYPTION_KEY || '')) errors.push('SHARED_MEDIA_ENCRYPTION_KEY must be the existing persistent 32-byte hex key. Do not regenerate it for migrated media.');
+  if (config.PAYMENT_PROVIDER !== 'paystack' || config.PAYSTACK_MODE !== (mode === 'beta' ? 'test' : 'live') ||
+      !String(config.PAYSTACK_SECRET_KEY || '').startsWith(mode === 'beta' ? 'sk_test_' : 'sk_live_'))
+    errors.push('Paystack provider, mode and secret key type must match the deployment mode.');
+  if (mode === 'beta' && !enabled(config.ALLOW_PAYSTACK_TEST_KEYS_IN_PRODUCTION)) errors.push('Explicitly allow test keys for the hosted beta.');
+  if (mode === 'live' && enabled(config.ALLOW_PAYSTACK_TEST_KEYS_IN_PRODUCTION)) errors.push('Disable test payment permission for live deployment.');
+  if (config.PAYSTACK_BASE_URL && normalize(config.PAYSTACK_BASE_URL) !== 'https://api.paystack.co') errors.push('Use the official Paystack API origin.');
+  if (normalize(config.PAYSTACK_CALLBACK_URL) !== canonicalFrontend + '/payment/callback') errors.push('PAYSTACK_CALLBACK_URL must match the configured web payment callback.');
+  for (const name of ['MOBILE_PAYMENT_RETURN_ORIGIN','ADMIN_OPERATIONS_ORIGIN']) {
+    if (!httpsOrigin(config[name] || config.RENDER_EXTERNAL_URL || '')) errors.push(name + ' must be a valid HTTPS origin (or use RENDER_EXTERNAL_URL).');
   }
-}
-
-function requireHttpsUrl(name) {
-  const value = process.env[name] || "";
-  if (!value) {
-    errors.push(`${name} is required.`);
-    return;
+  if (!config.CLAMAV_HOST) {
+    if (mode === 'beta' && config.MEDIA_SECURITY_MODE === 'beta') warnings.push('Restricted beta media mode has no full malware scanner. Not ready for public live uploads.');
+    else errors.push('Configure a reachable CLAMAV_HOST before unrestricted uploads.');
   }
-
-  if (!value.startsWith("https://")) {
-    errors.push(`${name} must be an https:// URL in production.`);
-  }
+  if (mode === 'live' && config.MEDIA_SECURITY_MODE === 'beta') errors.push('Disable limited beta media mode before going live.');
+  if (!(config.BREVO_API_KEY || (config.SMTP_HOST && config.SMTP_USER && config.SMTP_PASS)) ||
+      !(config.EMAIL_FROM || config.SMTP_FROM_EMAIL)) errors.push('Configure a real email provider and sender.');
+  try {
+    const mfa = JSON.parse(config.ADMIN_MFA_TOTP_SECRETS || '{}');
+    if (!mfa || Array.isArray(mfa) || !Object.keys(mfa).length || Object.values(mfa).some(v => typeof v !== 'string' || !/^[A-Z2-7]{32}$/.test(v)) || new Set(Object.values(mfa)).size !== Object.keys(mfa).length || Object.keys(mfa).some(key => key !== key.toLowerCase() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(key))) errors.push('Configure staff authenticator secrets.');
+  } catch { errors.push('ADMIN_MFA_TOTP_SECRETS must be a valid staff mapping.'); }
+  warnings.push('Confirm actual ingress/proxy behavior, DB role privileges, backup restore, provider delivery, and MFA enrollment in staging. This check never connects to any service.');
+  return {errors,warnings};
 }
 
-if (process.env.NODE_ENV !== "production") {
-  warnings.push("NODE_ENV is not production. Set NODE_ENV=production on the deployed backend.");
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const mode = process.argv.length === 3 ? {'--beta':'beta','--live':'live'}[process.argv[2]] : undefined;
+  const {errors,warnings} = deploymentReadiness(process.env, mode);
+  warnings.forEach(message => console.warn('WARNING: ' + message));
+  errors.forEach(message => console.error('FAIL: ' + message));
+  if (errors.length) process.exitCode = 1;
+  else console.log('CONFIGURATION CHECK PASSED — no provider or database connection was tested.');
 }
-
-requireHttpsUrl("FRONTEND_URL");
-
-if (normalizeUrl(process.env.FRONTEND_URL) !== canonicalFrontendUrl) {
-  errors.push(`FRONTEND_URL must be ${canonicalFrontendUrl}.`);
-}
-
-const corsOrigins = String(process.env.CORS_ORIGINS || "")
-  .split(",")
-  .map(normalizeUrl)
-  .filter(Boolean);
-
-if (corsOrigins.length !== 1 || corsOrigins[0] !== canonicalFrontendUrl) {
-  errors.push(`CORS_ORIGINS must contain only ${canonicalFrontendUrl}.`);
-}
-
-if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 48) {
-  errors.push("JWT_SECRET must be a random production secret with at least 48 characters.");
-}
-
-if (process.env.DATABASE_PROVIDER !== "postgres") {
-  errors.push("DATABASE_PROVIDER must be postgres for Neon production deployment.");
-}
-
-requireValue("DATABASE_URL");
-
-if ((process.env.DATABASE_URL || "").includes("localhost")) {
-  errors.push("DATABASE_URL points to localhost. Use the Neon pooled production connection string.");
-}
-
-if (/sslmode=(prefer|require|verify-ca)(?=&|$)/i.test(process.env.DATABASE_URL || "")) {
-  warnings.push("DATABASE_URL uses a legacy SSL mode. Prefer sslmode=verify-full&channel_binding=require for Neon.");
-}
-
-if (process.env.STORAGE_PROVIDER !== "cloudinary") {
-  errors.push("STORAGE_PROVIDER must be cloudinary for production deployment.");
-}
-
-requireValue("CLOUDINARY_CLOUD_NAME");
-requireValue("CLOUDINARY_API_KEY");
-requireValue("CLOUDINARY_API_SECRET");
-
-if ((process.env.PAYMENT_PROVIDER || "local") === "local") {
-  warnings.push("PAYMENT_PROVIDER is local. Use a live provider before accepting real payments.");
-}
-
-if (
-  (process.env.PAYMENT_PROVIDER || "").toLowerCase() === "paystack" &&
-  normalizeUrl(process.env.PAYSTACK_CALLBACK_URL) !== `${canonicalFrontendUrl}/payment/callback`
-) {
-  errors.push(`PAYSTACK_CALLBACK_URL must be ${canonicalFrontendUrl}/payment/callback.`);
-}
-
-if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
-  warnings.push("SMTP is not fully configured. Email verification/password reset will not send live emails.");
-}
-
-if (process.env.AUTO_VERIFY_AUTH === "true") {
-  errors.push("AUTO_VERIFY_AUTH must be false in production.");
-}
-
-if (process.env.AUTO_APPROVE_USED_LISTINGS === "true") {
-  warnings.push("AUTO_APPROVE_USED_LISTINGS is true. Usually this should be false in production.");
-}
-
-if (warnings.length) {
-  console.warn("Production warnings:");
-  for (const warning of warnings) console.warn(`- ${warning}`);
-}
-
-if (errors.length) {
-  console.error("Production readiness failed:");
-  for (const error of errors) console.error(`- ${error}`);
-  process.exit(1);
-}
-
-console.log("Production readiness check passed.");

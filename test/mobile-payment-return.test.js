@@ -35,7 +35,7 @@ test('mobile checkout actually initializes provider callback for each installed 
     for (const [target,scheme] of [['development','gleencit-dev'],['standalone','gleencexpo']]) {
       const id='checkout-'+target,ref=checkout(id);
       const payment=await initializeCheckout(owner,id,target); assert.equal(payment.mobileReturnTarget,target);
-      assert.match(requestBody.callback_url,/^https:\/\/gleank\.onrender\.com\/payment\/mobile-return\//);
+      assert.match(requestBody.callback_url,/^https:\/\/api\.gleenc\.com\/payment\/mobile-return\//);
       const bridge=callBridge(requestBody.callback_url,ref); assert.equal(bridge.status,200);assert.ok(bridge.html.includes(scheme+'://payment-return?kind=checkout&amp;id='+id));
       assert.equal(bridge.headers['Cache-Control'],'no-store');
       assert.equal(callBridge(requestBody.callback_url,'WRONG-ref').status,404);

@@ -1,18 +1,14 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 import { HttpError } from '../lib/http-error.js';
+import { mobilePublicOrigin } from './public-mobile-origin.js';
 
 const schemes = { development: 'gleencit-dev', standalone: 'gleencexpo' };
 const idPattern = /^[A-Za-z0-9_-]{1,140}$/;
 export function mobilePaymentReturnAvailable() {
   return Boolean(returnOrigin());
 }
-function returnOrigin() {
-  try {
-    const url = new URL(process.env.MOBILE_PAYMENT_RETURN_ORIGIN || process.env.RENDER_EXTERNAL_URL || '');
-    return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash ? url.origin : null;
-  } catch { return null; }
-}
+const returnOrigin = () => mobilePublicOrigin('MOBILE_PAYMENT_RETURN_ORIGIN');
 export function validateMobileReturnTarget(target) {
   if (target === undefined || target === '' || target === null) return '';
   if (!Object.hasOwn(schemes, target)) throw new HttpError(422, 'Invalid payment return target.');

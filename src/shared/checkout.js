@@ -1,4 +1,5 @@
-import { earningsView } from './finance.js';
+import { isPaystackAuthorizationUrl } from './paystack-url.js';
+import { earningsView, assertWalletBalanced } from './finance.js';
 import { paymentReference } from './paystack-reference.js';
 import { referralTerms } from './commission-policy.js';
 import { assertListingTier, verification } from './verification.js';
@@ -298,6 +299,8 @@ export function beginCheckout(userId, raw, key) {
   return transaction(() => {
     lockUsers([userId]);
     assertUser(userId);
+    if (db.prepare("SELECT 1 FROM shared_wallet_holds WHERE user_id=? AND (reason<>'seller_refund_liability' OR ?='wallet')").get(userId,input.method))
+      throw new HttpError(403, "This account needs a financial review.");
     const old = db
       .prepare(
         "SELECT * FROM shared_checkouts WHERE buyer_id=? AND idempotency_key=?",
@@ -405,6 +408,7 @@ export function beginCheckout(userId, raw, key) {
 }
 export function checkoutView(row) {
   const s = parse(row.snapshot_json);
+  const paymentUnderReview=!!db.prepare("SELECT 1 FROM shared_payment_incidents WHERE reference=? AND kind IN ('charge_reversed','charge_disputed')").get(row.reference);
   const items = (s.quotes || []).map(publicQuote);
   const groups = new Map();
   for (const item of items) {
@@ -423,7 +427,8 @@ export function checkoutView(row) {
     amountKobo: Number(row.total_kobo),
     currency: "NGN",
     reference: row.reference,
-    authorizationUrl: row.authorization_url || null,
+    paymentUnderReview,
+    authorizationUrl: !paymentUnderReview && ["initializing", "pending"].includes(row.status) && row.provider==="paystack" && isPaystackAuthorizationUrl(row.authorization_url) ? row.authorization_url : null,
     mobileReturnTarget: row.mobile_return_target || null,
     expiresAt: row.expires_at,
     createdAt: row.created_at,
@@ -457,7 +462,7 @@ export function cancelCheckout(userId, checkoutId) {
   });
 }
 export function releaseCheckoutStock(c, status = "cancelled") {
-  if (["cancelled", "expired", "paid", "refund_required"].includes(c.status))
+  if (["cancelled", "expired", "paid", "refund_required", "refunded"].includes(c.status))
     return;
   const s = parse(c.snapshot_json);
   lockProducts(s.quotes.map((q) => q.productId));
@@ -477,21 +482,24 @@ export function releaseCheckoutStock(c, status = "cancelled") {
 export function walletChange(userId, bucket, amount, eventKey, lineId = null) {
   if (!["available", "held"].includes(bucket) || !Number.isSafeInteger(amount))
     throw new Error("Invalid ledger mutation.");
+  return transaction(() => {
+  lockUsers([userId]);
   const existing = db.prepare("SELECT user_id,bucket,amount_kobo,order_line_id FROM shared_ledger WHERE event_key=?").get(eventKey);
   if (existing) {
     if (existing.user_id!==userId || existing.bucket!==bucket || Number(existing.amount_kobo)!==amount || (existing.order_line_id||null)!==(lineId||null))
       throw new HttpError(409, "Ledger event conflicts with its original transaction.");
     return;
   }
+  assertWalletBalanced(userId);
   db.prepare(
     "INSERT INTO shared_wallet_accounts(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING",
   ).run(userId);
   const column = bucket === "available" ? "available_kobo" : "held_kobo";
   const update = db
     .prepare(
-      `UPDATE shared_wallet_accounts SET ${column}=${column}+? WHERE user_id=? AND ${column}+?>=0`,
+      `UPDATE shared_wallet_accounts SET ${column}=${column}+? WHERE user_id=? AND ${column}+?>=0 AND ${column}+?<=9007199254740991`,
     )
-    .run(amount, userId, amount);
+    .run(amount, userId, amount, amount);
   if (update.changes !== 1)
     throw new HttpError(
       409,
@@ -500,13 +508,18 @@ export function walletChange(userId, bucket, amount, eventKey, lineId = null) {
   db.prepare(
     "INSERT INTO shared_ledger(id,user_id,event_key,bucket,amount_kobo,order_line_id,created_at) VALUES(?,?,?,?,?,?,?)",
   ).run(id("ledger"), userId, eventKey, bucket, amount, lineId, now());
+  });
+}
+export function checkoutParticipants(c) {
+  const quotes = parse(c.snapshot_json).quotes || [];
+  return [c.buyer_id, ...quotes.map(q => q.ownerId), ...quotes.map(q => q.promoterId)];
 }
 export function completeCheckout(checkoutId) {
   const c = db
     .prepare("SELECT * FROM shared_checkouts WHERE id=?")
     .get(checkoutId);
   if (!c) throw new HttpError(404, "Checkout not found.");
-  if (c.status === "paid") return;
+  if (["paid", "refunded"].includes(c.status)) return;
   if (["cancelled", "expired", "refund_required"].includes(c.status)) {
     db.prepare(
       "UPDATE shared_checkouts SET status='refund_required' WHERE id=?",
@@ -519,13 +532,15 @@ export function completeCheckout(checkoutId) {
   const fresh = db
     .prepare("SELECT status FROM shared_checkouts WHERE id=?")
     .get(c.id);
-  if (fresh.status === "paid") return;
+  if (["paid", "refunded"].includes(fresh.status)) return;
   if (["cancelled", "expired", "refund_required"].includes(fresh.status)) {
     db.prepare(
       "UPDATE shared_checkouts SET status='refund_required' WHERE id=?",
     ).run(c.id);
     return;
   }
+  if (!["ready", "failed", "initializing", "pending"].includes(fresh.status))
+    throw new HttpError(409, "Checkout is not payable.");
   for (const sellerId of sellers) {
     const group = s.quotes.filter((q) => q.ownerId === sellerId),
       delivery = Number(s.deliveries[sellerId] || 0),
@@ -600,7 +615,8 @@ export function completeCheckout(checkoutId) {
 }
 export function payFromWallet(userId, checkoutId) {
   return transaction(() => {
-    lockUsers([userId]);
+    const original = ownedCheckout(userId, checkoutId);
+    lockUsers(checkoutParticipants(original));
     const c = ownedCheckout(userId, checkoutId);
     if (c.status === "paid") return checkoutView(c);
     if (
@@ -609,6 +625,8 @@ export function payFromWallet(userId, checkoutId) {
       c.expires_at <= now()
     )
       throw new HttpError(409, "This wallet checkout is unavailable.");
+    if (db.prepare("SELECT 1 FROM shared_wallet_holds WHERE user_id=?").get(userId))
+      throw new HttpError(403, "This account needs a financial review.");
     walletChange(
       userId,
       "available",

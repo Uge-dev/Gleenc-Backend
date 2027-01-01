@@ -9,7 +9,7 @@ Object.assign(process.env, {
   NODE_ENV: 'test', DATABASE_PROVIDER: 'sqlite', DATABASE_PATH: path.join(directory, 'db.sqlite'),
   STORAGE_PROVIDER: 'local', SHARED_PRIVATE_STORAGE_PATH: path.join(directory, 'private'),
   JWT_SECRET: 'product-group-label-test-secret-at-least-forty-eight-characters',
-  PAYMENT_PROVIDER: 'local', FRONTEND_URL: 'http://localhost:5173',
+  PAYMENT_PROVIDER: 'local', PAYSTACK_MODE:'test', FRONTEND_URL: 'http://localhost:5173',
 });
 await import('../src/app.js');
 const { db, transaction } = await import('../src/db/database.js');
@@ -354,7 +354,7 @@ test('physical checkout, wallet and Paystack payment, QR and Yes/No work with no
     };
     assert.equal((await initializeCheckout('other',external.id)).status,'pending');
     const pay=db.prepare('SELECT * FROM shared_checkouts WHERE id=?').get(external.id);
-    assert.equal(applyCharge({reference:pay.reference,status:'success',currency:'NGN',amount:pay.total_kobo}),true);
+    assert.equal(applyCharge({reference:pay.reference,status:'success',currency:'NGN',domain:'test',amount:pay.total_kobo}),true);
     assert.equal(db.prepare('SELECT status FROM shared_checkouts WHERE id=?').get(external.id).status,'paid');
   }finally{Object.assign(env,old);globalThis.fetch=originalFetch;}
   for(const [c,method] of [[missing,'qr'],[unverified,'yes-no'],[external,'qr']]){

@@ -1,12 +1,17 @@
+import { migrateSecurityRateLimits } from "../lib/security-rate-limit-store.js";
 import { migrateGoogleFlow } from './google-flow.js';
 import { migrateVerification } from './verification.js';
 import { db, transaction } from "../db/database.js";
 // Additive only. Existing production data and web contracts remain intact.
 export function migrateShared() {
+  migrateSecurityRateLimits(db);
   migrateVerification();
   migrateGoogleFlow();
   transaction(() =>
     db.exec(`
+    CREATE TABLE IF NOT EXISTS shared_admin_login_limits (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,failed_count INTEGER NOT NULL,first_failure_at TEXT NOT NULL,locked_until TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS shared_admin_mfa_codes (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,seed_fingerprint TEXT NOT NULL,last_step INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS shared_admin_mfa_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,seed_fingerprint TEXT NOT NULL,verified_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_admin_bootstrap_runs (email TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(email,request_id));
     CREATE TABLE IF NOT EXISTS shared_saved (user_id TEXT NOT NULL REFERENCES users(id),product_id TEXT NOT NULL REFERENCES products(id),created_at TEXT NOT NULL,PRIMARY KEY(user_id,product_id));
     CREATE TABLE IF NOT EXISTS shared_push_devices (token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),platform TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL);
@@ -18,6 +23,9 @@ export function migrateShared() {
     CREATE TABLE IF NOT EXISTS shared_topups (id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),amount_kobo BIGINT NOT NULL,reference TEXT NOT NULL UNIQUE,idempotency_key TEXT NOT NULL,status TEXT NOT NULL,authorization_url TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,UNIQUE(user_id,idempotency_key));
     CREATE TABLE IF NOT EXISTS shared_provider_refund_links (provider_id TEXT PRIMARY KEY,kind TEXT NOT NULL,target_id TEXT NOT NULL,UNIQUE(kind,target_id));
     CREATE TABLE IF NOT EXISTS shared_finance_attempts (kind TEXT NOT NULL,target_id TEXT NOT NULL,last_attempt_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',PRIMARY KEY(kind,target_id));
+    CREATE TABLE IF NOT EXISTS shared_payout_account_attempts (user_id TEXT PRIMARY KEY REFERENCES users(id),window_at TEXT NOT NULL,attempts INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS shared_payout_account_changes (user_id TEXT PRIMARY KEY REFERENCES users(id),changed_at TEXT NOT NULL,payout_not_before TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS shared_payment_incidents (reference TEXT NOT NULL,kind TEXT NOT NULL,target_id TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(reference,kind));
     CREATE TABLE IF NOT EXISTS shared_wallet_holds (user_id TEXT PRIMARY KEY REFERENCES users(id),reason TEXT NOT NULL,created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_settings (user_id TEXT PRIMARY KEY REFERENCES users(id),data_json TEXT NOT NULL DEFAULT '{}');
     CREATE TABLE IF NOT EXISTS shared_fx_rates (rate_date TEXT PRIMARY KEY, ngn_per_usd_micros BIGINT NOT NULL CHECK(ngn_per_usd_micros>0), published_by TEXT NOT NULL REFERENCES users(id), published_at TEXT NOT NULL);
@@ -37,7 +45,7 @@ export function migrateShared() {
     CREATE TABLE IF NOT EXISTS shared_copyright_notices (id TEXT PRIMARY KEY, claimant_name TEXT NOT NULL, claimant_email TEXT NOT NULL, work_title TEXT NOT NULL, work_details TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, content_url TEXT NOT NULL, declaration TEXT NOT NULL, signature TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT, reviewed_at TEXT, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS shared_copyright_notices_status_idx ON shared_copyright_notices(status,created_at);
     CREATE TABLE IF NOT EXISTS shared_audit (id TEXT PRIMARY KEY, actor_id TEXT, action TEXT NOT NULL, target_id TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS shared_media (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, mime_type TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL, private_path TEXT NOT NULL, public_url TEXT NOT NULL, scan_status TEXT NOT NULL, provenance_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS shared_media (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, mime_type TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL, private_path TEXT NOT NULL, public_url TEXT NOT NULL, scan_status TEXT NOT NULL, provenance_json TEXT NOT NULL DEFAULT '{}', access_scope TEXT NOT NULL DEFAULT 'legacy', created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_media_payloads (media_id TEXT PRIMARY KEY REFERENCES shared_media(id) ON DELETE CASCADE, iv TEXT NOT NULL, tag TEXT NOT NULL, ciphertext TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS shared_contacts (owner_id TEXT NOT NULL REFERENCES users(id), contact_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY(owner_id,contact_id));
     CREATE TABLE IF NOT EXISTS shared_story_settings (user_id TEXT PRIMARY KEY REFERENCES users(id), audience TEXT NOT NULL DEFAULT 'everyone', allow_reshare INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL);
@@ -138,4 +146,9 @@ export function migrateShared() {
   db.exec('CREATE INDEX IF NOT EXISTS shared_package_claimed_idx ON shared_packages(status,delivery_claimed_at)');
   if (!db.prepare('PRAGMA table_info(shared_chat_settings)').all().some(row => row.name === 'hidden_at')) db.exec("ALTER TABLE shared_chat_settings ADD COLUMN hidden_at TEXT NOT NULL DEFAULT ''");
   if (!db.prepare('PRAGMA table_info(shared_media)').all().some(row => row.name === 'provenance_json')) db.exec("ALTER TABLE shared_media ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'");
+  if (!db.prepare('PRAGMA table_info(shared_media)').all().some(row => row.name === 'access_scope')) db.exec("ALTER TABLE shared_media ADD COLUMN access_scope TEXT NOT NULL DEFAULT 'legacy'");
+  db.exec('CREATE INDEX IF NOT EXISTS shared_stories_media_idx ON shared_stories(media_id)');
+  // Never silently republish historical story assets, even after expiry.
+  db.prepare("UPDATE shared_media SET access_scope='legacy_story' WHERE access_scope='legacy' AND EXISTS (SELECT 1 FROM shared_stories s WHERE s.media_id=shared_media.id)").run();
+
 }

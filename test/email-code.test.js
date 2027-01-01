@@ -31,6 +31,7 @@ const { app } = await import('../src/app.js');
 const { db } = await import('../src/db/database.js');
 const { requestEmailCode, verifyEmailCode } = await import('../src/services/email-code.service.js');
 const accounts = {};
+let accountSequence = 0;
 const codeFor = email => {
   const mail = emails.findLast(value => value.to[0].email === email);
   assert(mail, 'Verification email should be delivered');
@@ -38,8 +39,10 @@ const codeFor = email => {
 };
 async function account(name) {
   const email = name + '@email-code.test';
+  // Required and unique in the current registration contract; no SMS is sent.
+  const phone = '+234801234' + String(++accountSequence).padStart(4, '0');
   const response = await request(app).post('/api/v2/auth/register').send({
-    name, email, password: 'StrongPassword123!', client: 'mobile',
+    name, email, phone, password: 'StrongPassword123!', client: 'mobile',
   });
   assert.equal(response.status, 200, JSON.stringify(response.body));
   await new Promise(resolve => setImmediate(resolve));

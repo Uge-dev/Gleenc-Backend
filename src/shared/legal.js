@@ -1,6 +1,15 @@
 import { TERMS_VERSION } from './core.js';
 const support = process.env.SUPPORT_EMAIL || '[legal review: official contact email]';
+const childSafetyEmail = String(process.env.CHILD_SAFETY_EMAIL || '').trim();
+const childContactConfigured = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(childSafetyEmail);
 const documents = {
+    'child-safety': { title: 'GleencIt Child Safety Standards', version: '2026-12-29', contactConfigured: childContactConfigured, sections: [
+        ['Zero tolerance', 'GleencIt prohibits child sexual abuse and exploitation (CSAE), including grooming, sexual solicitation of children, sexual extortion, exploitation and child sexual abuse material (CSAM), whether real or digitally generated. Do not upload, request, trade, share or link to this content. These standards apply to listings, profiles, posts, stories, comments and private communications.'],
+        ['Age eligibility', 'GleencIt is intended for adults aged 18 or older. Do not misrepresent your age. The community consent requires an adult declaration; this is not proof of age. Report suspected underage accounts.'],
+        ['Report a concern', 'Use Report on the relevant account, listing, post, story, comment or message and choose Child safety. Reports are private to authorised personnel. Never send copies of suspected illegal material to support or another person. If a child is in immediate danger, contact the appropriate local emergency or child-protection service.'],
+        ['Response and accountability', 'Child-safety reports receive urgent priority. Authorised staff must restrict access to suspected material, review securely, take appropriate action, and preserve only evidence required by law. Confirmed CSAM must be reported to the appropriate legally designated authority in accordance with applicable laws. Staff must not redistribute suspected material.'],
+        ['Safety contact', childContactConfigured ? 'Child-safety concerns and official enquiries can be sent to ' + childSafetyEmail + '. Do not attach suspected illegal material.' : 'Use in-app reporting to raise a child-safety concern. A designated public child-safety contact must be configured before public release.']
+    ] },
     privacy: { title: 'Privacy Policy', sections: [
             ['About this policy', 'Gleenc operates a social marketplace where people discover products, communicate, buy, sell and reshare eligible listings. This policy explains how information is used across our website and mobile apps. Contact ' + support + ' with privacy questions or requests.'],
             ['Information we collect', 'We collect account and profile information you provide, including your name, username, contact details, location and selling details. We process listings, uploaded media, comments, messages, reports, order and delivery records, purchase entitlements, payment references and verification submissions. We also process session, security and device information needed to operate and protect your account. Bank details are submitted for payout verification; the app displays masked payout information. Card details entered on a payment provider’s checkout are handled by that provider.'],
@@ -27,6 +36,7 @@ const documents = {
             ['Account closure and contact', 'Account deletion can be requested in Settings. Outstanding financial or order obligations must be resolved first; required records may be retained with restricted access. Nothing in these terms removes rights that applicable law does not permit us to exclude. Contact ' + support + ' for support, complaints or questions about these terms.']
         ] },
     community: { title: 'Community Guidelines', sections: [
+            ['Protect children', 'GleencIt prohibits child sexual abuse and exploitation and child sexual abuse material. Read the Child Safety Standards and report suspected violations immediately.'],
             ['Respect people', 'Do not harass, threaten, exploit, discriminate against or expose private information about another person. Do not publish hateful or sexually exploitative content.'],
             ['Trade honestly', 'Use accurate product information and clear prices. Do not scam, impersonate, sell illegal or counterfeit goods, falsify verification or delivery evidence, or ask buyers to confirm packages they have not received.'],
             ['Respect ownership', 'Upload only material you own or are authorised to distribute. Clearly state digital-file licences. Do not share another person’s private attachments or identity documents without permission.'],
@@ -50,4 +60,4 @@ const documents = {
         ] }
 };
 export function legalDocument(kind) { const doc = documents[kind]; if (!doc)
-    return null; return { kind, version: TERMS_VERSION, draftRevision: '2026-11-14', draft: true, effectiveDate: 'Pending legal review', legalReviewRequired: ['registered business name', 'official contact email', 'business address', 'final provider and retention details'], ...doc, supportEmail: support }; }
+    return null; return { kind, version: TERMS_VERSION, draftRevision: '2026-11-14', draft: true, effectiveDate: 'Pending legal review', legalReviewRequired: ['registered business name', 'official contact email', 'business address', 'final provider and retention details'], ...doc, supportEmail: kind === 'child-safety' ? (childContactConfigured ? childSafetyEmail : '[legal review: child-safety contact]') : support }; }
